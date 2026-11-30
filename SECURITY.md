@@ -1,6 +1,6 @@
 # fez Security Document
 
-I designed fez in my free time, to enable my dream of remote, encrypted Time Machine backups to a cheap VPS provider that could be easily set up for my machines and my family members. I am a security professional by training, so fez's security is paramount to me - I put my own backups to this, but to some extent I must balance absolute security robustness with ease of installation and local overhead. The tradeoffs I have made are documented below.
+I designed fez in my free time, to enable my dream of remote encrypted Time Machine backups to a cheap VPS provider that could be easily set up for my machines and those of my family members. I am a security professional by training, so fez's security is paramount to me - I put my own backups to this, but to some extent I must balance absolute security robustness with ease of installation and local overhead. The tradeoffs I have made are documented below.
 
 ### Reporting Security Vulnerabilities
 
