@@ -2,6 +2,22 @@
 
 I designed fez in my free time, to enable my dream of remote, encrypted Time Machine backups to a cheap VPS provider that could be easily set up for my machines and my family members. I am a security professional by training, so fez's security is paramount to me - I put my own backups to this, but to some extent I must balance absolute security robustness with ease of installation and local overhead. The tradeoffs I have made are documented below.
 
+### Reporting Security Vulnerabilities
+
+Please report any security vulnerabilities to: `support{at}fezbackup.com` with `[SECURITY]` in the subject. I will do my best to quickly fix any vulnerabilities reported, push a new tagged release, and report an appropriate advisory to the [Github Advisories](https://github.com/fezbackup/fez/security/advisories).
+
+Updating the software stack can be done from the original Mac admin machine, with the `--server-only` flag:
+
+```
+./install.sh --server-only --multiuser 1.2.3.4
+```
+
+Alternately, you can use `install.sh --local` directly on the Linux server:
+
+```
+sudo ./install.sh --local --multiuser
+```
+
 ### Threat Model
 
 I have roughly grouped the threats I am concerned about into a tree and attempted to enumerate my mitigations, and unresolved risks.
