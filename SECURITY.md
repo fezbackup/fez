@@ -6,7 +6,9 @@ I designed fez in my free time, to enable my dream of remote, encrypted Time Mac
 
 I have roughly grouped the threats I am concerned about into a tree and attempted to enumerate my mitigations, and unresolved risks.
 
-T1. Compromise of fez server. The primary mitigation against a server-side compromise of fez is asking the user to choose a strong encryption password for all backups. By default, the install script generates a 128-bit UUID as a suggested password, and recommends writing it down somewhere.
+#### T1. Compromise of fez server.
+
+The primary mitigation against a server-side compromise of fez is asking the user to choose a strong encryption password for all backups. By default, the install script generates a 128-bit UUID as a suggested password, and recommends writing it down somewhere.
 
 a. Vulnerability in fez's nginx container. Nginx is the one necessarily exposed service in this stack, and was chosen due to its familiarity and flexibility for supporting the types of separate authentication mechanisms and SNI routing that was required here. While nginx bugs are rare, nginx is written in C and bugs certainly still happen ("nginx2root" was only barely not exploitable due to no HTTP/2). Some hardening mitigations exist here:
 - In single-user mode, an SMB password is still needed to access the Samba server container. In multi-user mode, nginx container compromise will allow you access to the admin UI, so SMB passwords do not help you.
@@ -22,13 +24,17 @@ e. Separate server-side compromise of Linux host. In the install guide, I recomm
 
 f. Supply chain compromise on the server-side software. Only two binaries are used for fez's server-side components: mbentley/docker-timemachine and nginx:alpine.
 
-T2. Network MITM of fez client->server communication. The primary mitigation is the use of TLS 1.3 with pinned certificates, and Time Machine encryption.
+#### T2. Network MITM of fez client->server communication.
+
+The primary mitigation is the use of TLS 1.3 with pinned certificates, and Time Machine encryption.
 
 a. Enrolling in a malicious server during a network MITM scenario. To mitigate this, the TLS server fingerprint is pinned in the script, or can be supplied by the client with `--fingerprint`.
 
 b. Client consumes a malicious Time Machine backup during a network MITM scenario. Mitigated by TLS 1.3 with pinned certificates.
 
-T3. Compromise of fez client. Such a vulnerability could be triggered by an active MITM attack (T2) or a compromise of the server (T1). While no client software is installed, fez uses the `openssl` binary to wrap unsafe SMB tunnels in mutual TLS 1.3, and ultimately Time Machine is a pile of OS code that touches no smbfs.
+#### T3. Compromise of fez client.
+
+Such a vulnerability could be triggered by an active MITM attack (T2) or a compromise of the server (T1). While no client software is installed, fez uses the `openssl` binary to wrap unsafe SMB tunnels in mutual TLS 1.3, and ultimately Time Machine is a pile of OS code that touches no smbfs.
 
 a. Vulnerability in <code>openssl</code> client. To help mitigate this, the openssl command is run as "nobody" with a very tight macOS seatbelt sandbox allowing only a few read calls.
 
@@ -36,4 +42,6 @@ b. Vulnerability in Time Machine or smbfs: no mitigation exists for this.
 
 c. Bit-flipping and sector swapping of server-side Time Machine volume. Time Machine encryption is <code>AES-XTS-128</code>, which does not include integrity checks - integrity checks of metadata are handled at the APFS layer, and file *content* has no memory check at all. As such, precise bit flips and sector swaps could net an attacker a foothold on a restored machine.
 
-T4. Another process on the fez client host accessing the fez share. The primary mitigation here is the SMB share password, which is randomly generated and saved in the keychain: as such access to the inetd port 127.0.0.1:445 does not net you authenticated access to any shares.
+#### T4. Another process on the fez client host accessing the fez share.
+
+The primary mitigation here is the SMB share password, which is randomly generated and saved in the keychain: as such access to the inetd port 127.0.0.1:445 does not net you authenticated access to any shares.
