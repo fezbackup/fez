@@ -44,6 +44,8 @@
     volumes:
       - /etc/fez/admin-ui.js:/app/admin-ui.js:ro
       - /etc/fez/install.sh:/app/install.sh:ro
+      # Public cert, read to pin the installer we hand out.
+      - /etc/fez/server-cert.pem:/etc/fez/server-cert.pem:ro
       - /etc/fez/users:/etc/fez/users
       - /etc/fez/client-certs.pem:/etc/fez/client-certs.pem
       - /etc/fez/enrollments.json:/etc/fez/enrollments.json

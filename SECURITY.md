@@ -24,11 +24,11 @@ T1. Compromise of fez server. The primary mitigation against a server-side compr
 
 T2. Network MITM of fez client->server communication. The primary mitigation is the use of TLS 1.3 with pinned certificates, and Time Machine encryption.
 
-    a. Enrolling in a malicious server during a network MITM scenario. Currently, Fez is Trust on First Use for client->server trust - the first time the install script is run, the client "trusts" the server that answers, pinning the TLS certificate afterward. This could be addressed by including the server TLS certificate fingerprint in the install.sh command arguments. TODO.
+    a. Enrolling in a malicious server during a network MITM scenario. To mitigate this, the TLS server fingerprint is pinned in the script, or can be supplied by the client with `--fingerprint`.
 
     b. Client consumes a malicious Time Machine backup during a network MITM scenario. Mitigated by TLS 1.3 with pinned certificates.
 
-T3. Compromise of fez client. Such a vulnerability could be triggered by an active MITM attack (T2) or a compromise of the server (T1). While no client software is installed, fez uses the `openssl` binary to wrap unsafe SMB tunnels in mutual TLS 1.3, and ultimately Time Machine is a heap of OS code that touches no smbfs.
+T3. Compromise of fez client. Such a vulnerability could be triggered by an active MITM attack (T2) or a compromise of the server (T1). While no client software is installed, fez uses the `openssl` binary to wrap unsafe SMB tunnels in mutual TLS 1.3, and ultimately Time Machine is a pile of OS code that touches no smbfs.
 
     a. Vulnerability in <code>openssl</code> client. To help mitigate this, the openssl command is run as "nobody" with a very tight macOS seatbelt sandbox allowing only a few read calls.
 

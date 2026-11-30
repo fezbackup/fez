@@ -48,43 +48,42 @@ fez installer 1.0.0
 Usage: install.sh [HOST] [options]
 
 Options:
-  -h, --host HOST     SSH hostname or IP of your VPS
-      --server HOST   Same thing, for when you are joining someone else's
-                      server and never log in to it
-  -p, --port PORT     SSH port (default: 22)
-  -u, --user USER     SSH user (default: root)
-      --tls-port PORT The port the tunnel listens on (default: 443)
+      --server HOST   Hostname or IP of the Linux VPS server.
+      --port PORT     SSH port (default: 22)
+      --user USER     SSH user (default: root)
+      --tls-port PORT The server port the tunnel listens on (default: 443)
       --share NAME    Name of the share on the server (default: timemachine)
       --enroll CODE   Join a server you have an invitation code for. No SSH
                       access needed: this Mac hands over its certificate and
-                      gets its share name and password back. Combine with
-                      --recovery to get back into a backup after a Mac dies,
-                      once the admin has issued you a new code.
-      --multiuser     Server side option. Enables admin UI and enroll endpoint
-                      service, so you can add people from a browser instead of
+                      gets its share name and password back.
+      --recovery      Set this mac up to read an existing backup rather than
+                      to make new ones. Installs the tunnel and mounts the
+                      share exactly as usual, then tells you how to open the
+                      backup instead of how to turn Time Machine on.
+      --multiuser     Server side setup option. Enables admin UI and enroll
+                      endpoints, so you can add people from a browser instead of
                       over SSH. The Mac that installs this is the only one that
                       can reach the admin page.
       --no-automount  Do not mount the share when finished
       --admin         Make this Mac an administrator: adds its certificate to
                       the server's admin list and switches the admin page on.
                       Implies --multiuser, and needs SSH access to the server.
-      --server-only   Update the server and nothing else: no certificate, no
-                      tunnel, no mount, no sudo needed here. Pass --multiuser
+      --server-only   Update the server over ssh and nothing else. Pass --multiuser
                       as well if the server runs the admin page.
       --no-ssh        Set up this Mac only, without touching the server.
                       Use this when someone else runs the server: it prints a
-                      certificate to hand them, and they add it for you.
-      --local         Set up the server side on the machine you are running
-                      this on, as root. No Mac, no ssh, no tunnel.
+                      certificate to send them, and they add it for you.
+      --local         Use when running this script on the linux server to set
+                      it up. Does not perform any of the Mac client steps.
       --uninstall     Undo everything on this Mac: the tunnels, /etc/fez, the
-                      loopback alias and the logs. Leaves the server, and the
-                      backups on it, completely alone.
-      --recovery      Set this mac up to read an existing backup rather than
-                      to make new ones. Installs the tunnel and mounts the
-                      share exactly as usual, then tells you how to open the
-                      backup instead of how to turn Time Machine on. Combine
-                      with --enroll or --no-ssh as normal.
+                      loopback alias and the logs. Leaves the server and the
+                      backups on it alone.
+      --fingerprint   Require the server certificate to match this SHA-256
+                      fingerprint rather than trusting whatever answers.
       --help          Show this message
+
+The server must be a Linux distro that you can SSH into. For non-Debian
+based Linux, you must also install docker yourself first.
 ```
 
 ## How it works

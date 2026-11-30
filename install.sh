@@ -46,6 +46,9 @@ SERVER_ONLY="0"
 LOCAL="0"
 UNINSTALL="0"
 ENROLL_CODE=""
+EXPECTED_FINGERPRINT=""
+# Separate from the value: admin-ui bakes a default into the copy it serves.
+FINGERPRINT_GIVEN="0"
 
 WORK_DIR=""
 SSH_CTL=""
@@ -74,42 +77,38 @@ fez installer ${FEZ_VERSION}
 Usage: install.sh [HOST] [options]
 
 Options:
-  -h, --host HOST     SSH hostname or IP of your VPS
-      --server HOST   Same thing, for when you are joining someone else's
-                      server and never log in to it
-  -p, --port PORT     SSH port (default: 22)
-  -u, --user USER     SSH user (default: root)
-      --tls-port PORT The port the tunnel listens on (default: 443)
+      --server HOST   Hostname or IP of the Linux VPS server.
+      --port PORT     SSH port (default: 22)
+      --user USER     SSH user (default: root)
+      --tls-port PORT The server port the tunnel listens on (default: 443)
       --share NAME    Name of the share on the server (default: timemachine)
       --enroll CODE   Join a server you have an invitation code for. No SSH
                       access needed: this Mac hands over its certificate and
-                      gets its share name and password back. Combine with
-                      --recovery to get back into a backup after a Mac dies,
-                      once the admin has issued you a new code.
-      --multiuser     Server side option. Enables admin UI and enroll endpoint
-                      service, so you can add people from a browser instead of
+                      gets its share name and password back.
+      --recovery      Set this mac up to read an existing backup rather than
+                      to make new ones. Installs the tunnel and mounts the
+                      share exactly as usual, then tells you how to open the
+                      backup instead of how to turn Time Machine on.
+      --multiuser     Server side setup option. Enables admin UI and enroll
+                      endpoints, so you can add people from a browser instead of
                       over SSH. The Mac that installs this is the only one that
                       can reach the admin page.
       --no-automount  Do not mount the share when finished
       --admin         Make this Mac an administrator: adds its certificate to
                       the server's admin list and switches the admin page on.
                       Implies --multiuser, and needs SSH access to the server.
-      --server-only   Update the server and nothing else: no certificate, no
-                      tunnel, no mount, no sudo needed here. Pass --multiuser
+      --server-only   Update the server over ssh and nothing else. Pass --multiuser
                       as well if the server runs the admin page.
       --no-ssh        Set up this Mac only, without touching the server.
                       Use this when someone else runs the server: it prints a
-                      certificate to hand them, and they add it for you.
-      --local         Set up the server side on the machine you are running
-                      this on, as root. No Mac, no ssh, no tunnel.
+                      certificate to send them, and they add it for you.
+      --local         Use when running this script on the linux server to set
+                      it up. Does not perform any of the Mac client steps.
       --uninstall     Undo everything on this Mac: the tunnels, /etc/fez, the
-                      loopback alias and the logs. Leaves the server, and the
-                      backups on it, completely alone.
-      --recovery      Set this mac up to read an existing backup rather than
-                      to make new ones. Installs the tunnel and mounts the
-                      share exactly as usual, then tells you how to open the
-                      backup instead of how to turn Time Machine on. Combine
-                      with --enroll or --no-ssh as normal.
+                      loopback alias and the logs. Leaves the server and the
+                      backups on it alone.
+      --fingerprint   Require the server certificate to match this SHA-256
+                      fingerprint rather than trusting whatever answers.
       --help          Show this message
 
 The server must be a Linux distro that you can SSH into. For non-Debian
@@ -132,9 +131,9 @@ trap cleanup EXIT INT TERM
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
-      -h|--host|--server) SSH_HOST="${2:-}"; shift 2 ;;
-      -p|--port) SSH_PORT="${2:-}"; shift 2 ;;
-      -u|--user) SSH_USER="${2:-}"; shift 2 ;;
+      --server) SSH_HOST="${2:-}"; shift 2 ;;
+      --port) SSH_PORT="${2:-}"; shift 2 ;;
+      --user) SSH_USER="${2:-}"; shift 2 ;;
       --no-automount) NO_AUTOMOUNT="1"; shift ;;
       --no-ssh) NO_SSH="1"; shift ;;
       --recovery) RECOVERY="1"; shift ;;
@@ -146,6 +145,7 @@ parse_args() {
       --enroll) ENROLL_CODE="${2:-}"; shift 2 ;;
       --share) SHARE_NAME="${2:-}"; shift 2 ;;
       --tls-port) REMOTE_TLS_PORT="${2:-}"; shift 2 ;;
+      --fingerprint) EXPECTED_FINGERPRINT="${2:-}"; FINGERPRINT_GIVEN="1"; shift 2 ;;
       --help) usage; exit 0 ;;
       -*) die "unknown option: $1 (try --help)" ;;
       *) SSH_HOST="$1"; shift ;;
@@ -155,6 +155,29 @@ parse_args() {
   # Nothing below needs a server: uninstalling only touches this Mac.
   if [ "$UNINSTALL" = "1" ]; then
     return 0
+  fi
+
+  # Strip spaces, colons and any "SHA256 Fingerprint=" prefix, so the output
+  # of openssl x509 -fingerprint pastes in as-is. Keyed on the flag, not the
+  # value: --fingerprint "" must fail rather than quietly skip the check.
+  if [ "$FINGERPRINT_GIVEN" = "1" ]; then
+    local bad="fingerprint must be 64 hex characters, as printed by openssl x509 -noout -fingerprint -sha256: $EXPECTED_FINGERPRINT"
+    EXPECTED_FINGERPRINT="$(printf '%s' "$EXPECTED_FINGERPRINT" \
+      | tr -d '[:space:]:' | sed 's/.*=//' | tr 'A-F' 'a-f')"
+    case "$EXPECTED_FINGERPRINT" in
+      *[!0-9a-f]*) die "$bad" ;;
+    esac
+    [ "${#EXPECTED_FINGERPRINT}" = "64" ] || die "$bad"
+  fi
+
+  # --local sets up this machine itself and --server-only touches only the
+  # server, so the flag is moot in both cases rather than silently ignored. A
+  # baked-in default is not an error here, only one typed on the command line.
+  if [ "$FINGERPRINT_GIVEN" = "1" ] && [ "$LOCAL" = "1" ]; then
+    die "--fingerprint verifies the server you connect to; --local sets up this machine and connects to nothing"
+  fi
+  if [ "$FINGERPRINT_GIVEN" = "1" ] && [ "$SERVER_ONLY" = "1" ]; then
+    die "--fingerprint verifies the certificate a Mac fetches; --server-only runs the server up and fetches nothing on this Mac"
   fi
 
   # Contradictory flags, before anything is asked for.
@@ -883,6 +906,7 @@ const USERS_DIR = path.join(CONF_DIR, 'users');
 const CLIENT_CERTS = path.join(CONF_DIR, 'client-certs.pem');
 const DATA_DIR = process.env.TM_DATA_DIR || '/tm';
 const INSTALLER = process.env.FEZ_INSTALLER || '/app/install.sh';
+const SERVER_CERT = process.env.FEZ_SERVER_CERT || path.join(CONF_DIR, 'server-cert.pem');
 const ENROLL_QUEUE = process.env.ENROLL_QUEUE || 'http://enroll-queue:8001';
 const ENROLL_FILE = process.env.ENROLL_FILE || path.join(CONF_DIR, 'enrollments.json');
 const ENROLL_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -1485,15 +1509,18 @@ async function renderHome(error) {
     const note = lastInvite.kind === 'replacement'
       ? `<p class="muted">Remember to revoke any old client certificates under <strong>allowed clients</strong>.</p>`
       : '';
+    const pin = lastInvite.pin
+      ? ` \\
+  --fingerprint ${escapeHtml(lastInvite.pin)}` : '';
     const body = lastInvite.code
-      ? `<pre>Share password: ${escapeHtml(lastInvite.password)}
-./install.sh --server ${escapeHtml(lastInvite.server)} --enroll ${escapeHtml(lastInvite.code)}</pre>
-      <p><a href="/install.sh" download>download install.sh</a> and send it with
-      the line above.</p>
+      ? `<p><a href="/install.sh?invite=${escapeHtml(idOf(lastInvite.code))}" download>download
+      ${who}'s install.sh</a> and send it over. The server address, the certificate
+      fingerprint and the invitation are embedded in it.</p>
       ${note}
-      <p class="muted">The code works only once, and expires on
-      ${new Date(lastInvite.expiresAt).toISOString().slice(0, 10)}. Send the code
-      and the script securely to the user.`
+      <p class="muted">The invitation works only once, and expires on
+      ${new Date(lastInvite.expiresAt).toISOString().slice(0, 10)}. With a copy of
+      install.sh from anywhere else, the command is:</p>
+      <pre>./install.sh --server ${escapeHtml(lastInvite.server)} --enroll ${escapeHtml(lastInvite.code)}${pin}</pre>`
       : lastInvite.kind === 'password'
       ? `<pre>Share password: ${escapeHtml(lastInvite.password)}</pre>
       <p class="muted">Type this into Finder when mounting the share.`
@@ -1548,6 +1575,54 @@ sudo launchctl disable system/${ADMIN_LABEL}</pre>
 `);
 }
 
+// SHA-256 of the server certificate, for pinning an install against a MITM.
+// Cached: the certificate only changes when the server is rebuilt.
+let serverPin;
+function serverFingerprint() {
+  if (serverPin !== undefined) return serverPin;
+  try {
+    const cert = new crypto.X509Certificate(fs.readFileSync(SERVER_CERT));
+    serverPin = cert.fingerprint256.replace(/:/g, '').toLowerCase();
+  } catch (err) {
+    log('could not read', SERVER_CERT + ':', err.code || err.message);
+    serverPin = null;
+  }
+  return serverPin;
+}
+
+// Goes into a double-quoted shell string, so refuse anything but a host.
+const HOST_PATTERN = /^[A-Za-z0-9.:[\]-]+$/;
+function serverAddress() {
+  const addr = process.env.SERVER_ADDRESS || '';
+  if (addr && !HOST_PATTERN.test(addr)) {
+    log('warning: SERVER_ADDRESS is not a hostname or address, not baking it in');
+    return '';
+  }
+  return addr;
+}
+
+// Fills in the installer's own defaults, so the copy we hand out needs no
+// arguments. Defaults only: a flag on the command line still wins.
+// code is the invitation, and is left out of the copy anyone can download.
+function bakeInstaller(body, code) {
+  let text = body.toString('utf8');
+  const values = {
+    SSH_HOST: serverAddress(),
+    EXPECTED_FINGERPRINT: serverFingerprint() || '',
+    ENROLL_CODE: code || '',
+  };
+  for (const [name, value] of Object.entries(values)) {
+    if (!value) continue;
+    const line = new RegExp(`^${name}=""$`, 'm');
+    if (!line.test(text)) {
+      log('warning: no', name, 'line to bake in', INSTALLER);
+      continue;
+    }
+    text = text.replace(line, `${name}="${value}"`);
+  }
+  return Buffer.from(text, 'utf8');
+}
+
 // Gets a code and remembers it for the banner.
 // invite is null when the admin asked for a share without a code.
 // kind is 'new', 'replacement' or 'password', and decides what the banner says.
@@ -1559,6 +1634,7 @@ function announce(name, password, invite, kind) {
     code: invite ? invite.enrollcode : null,
     expiresAt: invite ? invite.expiresAt : null,
     server: process.env.SERVER_ADDRESS || '<server address>',
+    pin: serverFingerprint(),
   };
 }
 
@@ -1687,6 +1763,21 @@ const server = http.createServer(async (req, res) => {
         return send(404, 'text/plain', 'no installer on this server\n');
       }
       if (!body.length) return send(404, 'text/plain', 'the installer copy is empty\n');
+      // The plaintext code is never stored, only held for the open banner, so
+      // a pre-filled installer exists for that one invitation and no other.
+      const want = url.searchParams.get('invite');
+      let code = null;
+      if (want) {
+        if (!lastInvite || !lastInvite.code || idOf(lastInvite.code) !== want) {
+          return send(404, 'text/plain',
+            'that invitation is no longer open; issue a new one\n');
+        }
+        if (!readEnrollments().some((e) => e.hash === want)) {
+          return send(404, 'text/plain', 'that invitation has been used or cancelled\n');
+        }
+        code = lastInvite.code;
+      }
+      body = bakeInstaller(body, code);
       res.writeHead(200, {
         'content-type': 'text/x-shellscript',
         'content-disposition': 'attachment; filename="install.sh"',
@@ -1921,6 +2012,8 @@ if [ "${MULTIUSER:-0}" = "1" ]; then
     volumes:
       - /etc/fez/admin-ui.js:/app/admin-ui.js:ro
       - /etc/fez/install.sh:/app/install.sh:ro
+      # Public cert, read to pin the installer we hand out.
+      - /etc/fez/server-cert.pem:/etc/fez/server-cert.pem:ro
       - /etc/fez/users:/etc/fez/users
       - /etc/fez/client-certs.pem:/etc/fez/client-certs.pem
       - /etc/fez/enrollments.json:/etc/fez/enrollments.json
@@ -2096,6 +2189,33 @@ wait_until_trusted() {
   note "way, so try mounting the share again in a minute"
 }
 
+# sha256 of a certificate on stdin, as lowercase hex without colons: the same
+# form --fingerprint takes, so the two are directly comparable.
+fingerprint_of() {
+  "$OPENSSL" x509 -noout -fingerprint -sha256 2>/dev/null \
+    | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f'
+}
+
+# Refuses to continue unless the given certificate is exactly the one pinned
+# with --fingerprint. The check runs even when the certificate came over SSH,
+# so a misbehaving server is caught there too.
+check_server_fingerprint() {
+  local cert="$1" actual
+  [ -n "$EXPECTED_FINGERPRINT" ] || return 0
+
+  actual="$(printf '%s\n' "$cert" | fingerprint_of)"
+  if [ "$actual" != "$EXPECTED_FINGERPRINT" ]; then
+    die "the server certificate does not match --fingerprint
+    expected: $EXPECTED_FINGERPRINT
+    actual:   ${actual:-<unparseable certificate>}
+
+    This could mean the address is wrong or someone is between you and the
+    server. Do not continue; confirm the fingerprint with whoever runs the
+    server."
+  fi
+  say "server certificate matches --fingerprint (sha256)"
+}
+
 # Grabs the server cert off the wire, TOFU.
 certificate_from_tls() {
   # openssl exits non-zero here because we send no client certificate
@@ -2123,13 +2243,17 @@ fetch_server_certificate() {
     *) die "server certificate looks wrong" ;;
   esac
 
+  check_server_fingerprint "$cert"
+
   printf '%s\n' "$cert" | sudo tee "$CONF_DIR/server-ca.pem" > /dev/null
   sudo chmod 644 "$CONF_DIR/server-ca.pem"
   say "saved to $CONF_DIR/server-ca.pem"
 
   if [ "$NO_SSH" = "1" ]; then
-    note "fingerprint: $(printf '%s\n' "$cert" | "$OPENSSL" x509 -noout -fingerprint -sha256 | cut -d= -f2)"
-    note "worth confirming that with whoever runs the server"
+    note "fingerprint: $(printf '%s\n' "$cert" | fingerprint_of)"
+    if [ -z "$EXPECTED_FINGERPRINT" ]; then
+      note "worth confirming that with whoever runs the server"
+    fi
   fi
 }
 
@@ -2482,7 +2606,11 @@ $admin_state
 
   The user then runs the installer with the enroll code:
 
-    ./install.sh --server $SSH_HOST --enroll <code>
+    ./install.sh --server $SSH_HOST --enroll <code> \\
+      --fingerprint $(fingerprint_of < "$CONF_DIR/server-ca.pem")
+
+  The fingerprint is this server's certificate. Without it the installer
+  trusts whatever answers on first contact.
 BANNER
   fi
 

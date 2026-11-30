@@ -17,6 +17,7 @@ const USERS_DIR = path.join(CONF_DIR, 'users');
 const CLIENT_CERTS = path.join(CONF_DIR, 'client-certs.pem');
 const DATA_DIR = process.env.TM_DATA_DIR || '/tm';
 const INSTALLER = process.env.FEZ_INSTALLER || '/app/install.sh';
+const SERVER_CERT = process.env.FEZ_SERVER_CERT || path.join(CONF_DIR, 'server-cert.pem');
 const ENROLL_QUEUE = process.env.ENROLL_QUEUE || 'http://enroll-queue:8001';
 const ENROLL_FILE = process.env.ENROLL_FILE || path.join(CONF_DIR, 'enrollments.json');
 const ENROLL_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -619,15 +620,18 @@ async function renderHome(error) {
     const note = lastInvite.kind === 'replacement'
       ? `<p class="muted">Remember to revoke any old client certificates under <strong>allowed clients</strong>.</p>`
       : '';
+    const pin = lastInvite.pin
+      ? ` \\
+  --fingerprint ${escapeHtml(lastInvite.pin)}` : '';
     const body = lastInvite.code
-      ? `<pre>Share password: ${escapeHtml(lastInvite.password)}
-./install.sh --server ${escapeHtml(lastInvite.server)} --enroll ${escapeHtml(lastInvite.code)}</pre>
-      <p><a href="/install.sh" download>download install.sh</a> and send it with
-      the line above.</p>
+      ? `<p><a href="/install.sh?invite=${escapeHtml(idOf(lastInvite.code))}" download>download
+      ${who}'s install.sh</a> and send it over. The server address, the certificate
+      fingerprint and the invitation are embedded in it.</p>
       ${note}
-      <p class="muted">The code works only once, and expires on
-      ${new Date(lastInvite.expiresAt).toISOString().slice(0, 10)}. Send the code
-      and the script securely to the user.`
+      <p class="muted">The invitation works only once, and expires on
+      ${new Date(lastInvite.expiresAt).toISOString().slice(0, 10)}. With a copy of
+      install.sh from anywhere else, the command is:</p>
+      <pre>./install.sh --server ${escapeHtml(lastInvite.server)} --enroll ${escapeHtml(lastInvite.code)}${pin}</pre>`
       : lastInvite.kind === 'password'
       ? `<pre>Share password: ${escapeHtml(lastInvite.password)}</pre>
       <p class="muted">Type this into Finder when mounting the share.`
@@ -682,6 +686,54 @@ sudo launchctl disable system/${ADMIN_LABEL}</pre>
 `);
 }
 
+// SHA-256 of the server certificate, for pinning an install against a MITM.
+// Cached: the certificate only changes when the server is rebuilt.
+let serverPin;
+function serverFingerprint() {
+  if (serverPin !== undefined) return serverPin;
+  try {
+    const cert = new crypto.X509Certificate(fs.readFileSync(SERVER_CERT));
+    serverPin = cert.fingerprint256.replace(/:/g, '').toLowerCase();
+  } catch (err) {
+    log('could not read', SERVER_CERT + ':', err.code || err.message);
+    serverPin = null;
+  }
+  return serverPin;
+}
+
+// Goes into a double-quoted shell string, so refuse anything but a host.
+const HOST_PATTERN = /^[A-Za-z0-9.:[\]-]+$/;
+function serverAddress() {
+  const addr = process.env.SERVER_ADDRESS || '';
+  if (addr && !HOST_PATTERN.test(addr)) {
+    log('warning: SERVER_ADDRESS is not a hostname or address, not baking it in');
+    return '';
+  }
+  return addr;
+}
+
+// Fills in the installer's own defaults, so the copy we hand out needs no
+// arguments. Defaults only: a flag on the command line still wins.
+// code is the invitation, and is left out of the copy anyone can download.
+function bakeInstaller(body, code) {
+  let text = body.toString('utf8');
+  const values = {
+    SSH_HOST: serverAddress(),
+    EXPECTED_FINGERPRINT: serverFingerprint() || '',
+    ENROLL_CODE: code || '',
+  };
+  for (const [name, value] of Object.entries(values)) {
+    if (!value) continue;
+    const line = new RegExp(`^${name}=""$`, 'm');
+    if (!line.test(text)) {
+      log('warning: no', name, 'line to bake in', INSTALLER);
+      continue;
+    }
+    text = text.replace(line, `${name}="${value}"`);
+  }
+  return Buffer.from(text, 'utf8');
+}
+
 // Gets a code and remembers it for the banner.
 // invite is null when the admin asked for a share without a code.
 // kind is 'new', 'replacement' or 'password', and decides what the banner says.
@@ -693,6 +745,7 @@ function announce(name, password, invite, kind) {
     code: invite ? invite.enrollcode : null,
     expiresAt: invite ? invite.expiresAt : null,
     server: process.env.SERVER_ADDRESS || '<server address>',
+    pin: serverFingerprint(),
   };
 }
 
@@ -821,6 +874,21 @@ const server = http.createServer(async (req, res) => {
         return send(404, 'text/plain', 'no installer on this server\n');
       }
       if (!body.length) return send(404, 'text/plain', 'the installer copy is empty\n');
+      // The plaintext code is never stored, only held for the open banner, so
+      // a pre-filled installer exists for that one invitation and no other.
+      const want = url.searchParams.get('invite');
+      let code = null;
+      if (want) {
+        if (!lastInvite || !lastInvite.code || idOf(lastInvite.code) !== want) {
+          return send(404, 'text/plain',
+            'that invitation is no longer open; issue a new one\n');
+        }
+        if (!readEnrollments().some((e) => e.hash === want)) {
+          return send(404, 'text/plain', 'that invitation has been used or cancelled\n');
+        }
+        code = lastInvite.code;
+      }
+      body = bakeInstaller(body, code);
       res.writeHead(200, {
         'content-type': 'text/x-shellscript',
         'content-disposition': 'attachment; filename="install.sh"',
