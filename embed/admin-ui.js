@@ -628,10 +628,12 @@ async function renderHome(error) {
       ${who}'s install.sh</a> and send it over. The server address, the certificate
       fingerprint and the invitation are embedded in it.</p>
       ${note}
+      <p>To use it, run:</p>
+      <pre>bash ~/Downloads/install.sh</pre>
       <p class="muted">The invitation works only once, and expires on
       ${new Date(lastInvite.expiresAt).toISOString().slice(0, 10)}. With a copy of
       install.sh from anywhere else, the command is:</p>
-      <pre>./install.sh --server ${escapeHtml(lastInvite.server)} --enroll ${escapeHtml(lastInvite.code)}${pin}</pre>`
+      <pre>bash ~/Downloads/install.sh --server ${escapeHtml(lastInvite.server)} --enroll ${escapeHtml(lastInvite.code)}${pin}</pre>`
       : lastInvite.kind === 'password'
       ? `<pre>Share password: ${escapeHtml(lastInvite.password)}</pre>
       <p class="muted">Type this into Finder when mounting the share.`

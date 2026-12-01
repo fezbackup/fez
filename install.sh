@@ -1517,10 +1517,12 @@ async function renderHome(error) {
       ${who}'s install.sh</a> and send it over. The server address, the certificate
       fingerprint and the invitation are embedded in it.</p>
       ${note}
+      <p>To use it, run:</p>
+      <pre>bash ~/Downloads/install.sh</pre>
       <p class="muted">The invitation works only once, and expires on
       ${new Date(lastInvite.expiresAt).toISOString().slice(0, 10)}. With a copy of
       install.sh from anywhere else, the command is:</p>
-      <pre>./install.sh --server ${escapeHtml(lastInvite.server)} --enroll ${escapeHtml(lastInvite.code)}${pin}</pre>`
+      <pre>bash ~/Downloads/install.sh --server ${escapeHtml(lastInvite.server)} --enroll ${escapeHtml(lastInvite.code)}${pin}</pre>`
       : lastInvite.kind === 'password'
       ? `<pre>Share password: ${escapeHtml(lastInvite.password)}</pre>
       <p class="muted">Type this into Finder when mounting the share.`
@@ -2550,11 +2552,12 @@ print_instructions() {
 
 ${GREEN}${BOLD}Setup is complete.${RESET}
 
-${BOLD}Write this down now.${RESET} It is not stored anywhere you can read it back,
-and losing it means losing the backups.
+${BOLD}Write your backup password down now. You cannot restore your backups if you lose it!${RESET}
 
   Backup password     ${BOLD}$backup_password${RESET}
                       (use this when Time Machine asks to encrypt the disk)
+
+Other share details:
 
   Share            smb://$LOOPBACK_IP/$SHARE_NAME
   Share username   $SMB_USER
@@ -2596,21 +2599,8 @@ ${BOLD}Adding other people${RESET}
 
 $admin_state
 
-  It lists the shares and how much each is using, and the Add button creates
+  This page lists the shares and how much each is using, and the Add button creates
   one and gives you an invitation code to send.
-
-  To turn the page off:
-
-    sudo launchctl bootout system/$ADMIN_LABEL
-    sudo launchctl disable system/$ADMIN_LABEL
-
-  The user then runs the installer with the enroll code:
-
-    ./install.sh --server $SSH_HOST --enroll <code> \\
-      --fingerprint $(fingerprint_of < "$CONF_DIR/server-ca.pem")
-
-  The fingerprint is this server's certificate. Without it the installer
-  trusts whatever answers on first contact.
 BANNER
   fi
 
@@ -2642,11 +2632,10 @@ ${BOLD}Then, once they confirm${RESET}
   5. Add Backup Disk, choose $SHARE_NAME
   6. Turn on Encrypt Backup with the password below
 
-  Restoring rather than starting fresh? Skip 4 to 6. Open
+  Restoring rather than starting fresh? Skip 4 to 6. Double-click
   <your mac>.sparsebundle inside the share and use Migration Assistant.
 
-${BOLD}Write this down now.${RESET} It is yours alone, the server does not have it,
-and losing it means losing this Mac's backups.
+${BOLD}Write your backup password down now. You cannot restore your backups if you lose it!${RESET}
 
   Backup password  ${BOLD}$backup_password${RESET}
 
@@ -2668,23 +2657,14 @@ ${GREEN}${BOLD}Ready to restore.${RESET} The tunnel is installed and the share i
 
 ${BOLD}Open the backup${RESET}
 
-  The share is not the backup. Time Machine keeps everything inside a
-  sparsebundle, and Migration Assistant will not open one for you.
-
   1. In Finder, open smb://$LOOPBACK_IP/$SHARE_NAME
   2. Double-click <your mac>.sparsebundle
-  3. Enter the backup password if you encrypted it
-  4. It mounts as "Time Machine Backups"
+  3. Enter the backup password
 
 ${BOLD}Then restore${RESET}
 
   Open Migration Assistant from the Utilities folder, choose to transfer from
   a Time Machine backup, and pick "Time Machine Backups".
-
-  Time Machine has deliberately not been set up on this mac, so nothing will
-  start backing up over your restore. The install itself is complete: when you
-  do want this mac backing up, add $SHARE_NAME in System Settings, General,
-  Time Machine, and tick Encrypt Backup.
 
   Tunnel logs: $LOG_FILE
 
@@ -2702,7 +2682,7 @@ uninstall() {
   say "  the $LOOPBACK_IP alias on lo0"
   say "  $LOG_FILE"
   say ""
-  say "Your backups, and the server holding them, are not touched. Without the"
+  say "Your backups, and the server hosting them, are not touched. Without the"
   say "key in $CONF_DIR this Mac can no longer connect, so keep a"
   say "note of your backup password before going further."
   say ""
@@ -2848,7 +2828,7 @@ BANNER
 
   step "Checking for administrator access"
   say "If you are asked for a password here, it is the login password for this"
-  say "Mac, the one you use to unlock it. Not your server password."
+  say "Mac, the one you use to unlock it. (Not your server password!)"
   note "needed to install the tunnel into /etc and /Library/LaunchDaemons"
   sudo -v || die "this installer needs administrator access on this Mac"
   say "ok"
