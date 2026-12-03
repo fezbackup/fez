@@ -11,8 +11,7 @@ mkdir -p /var/lib/samba/private /var/log/samba/cores /run/samba
 build_config() {
   tmp="$CONF.new"
 
-  # Copied verbatim from mbentley/timemachine: every fruit: line here is someone
-  # else's debugged Time Machine failure. Do not tidy.
+  # macOS-required settings and overrides. do not change.
   cat > "$tmp" <<'GLOBAL' || return 1
 [global]
    access based share enum = yes
@@ -24,7 +23,7 @@ build_config() {
    server min protocol = SMB2
    ntlm auth = no
    server role = standalone server
-   smb ports = 445
+   smb ports = 4445
    workgroup = WORKGROUP
    vfs objects = fruit streams_xattr
    fruit:aapl = yes
@@ -79,7 +78,6 @@ SHARE
     echo "--- share $SHARE_NAME at /tm/$TM_USERNAME uid $TM_UID"
   done
 
-  # Atomic, so smbd never reads a half-written config.
   mv "$tmp" "$CONF" || return 1
 }
 

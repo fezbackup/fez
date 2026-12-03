@@ -20,6 +20,14 @@ services:
     restart: always
     logging: *fez-logging
     entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID # smbd forks per connection and becomes the share's user
+      - SETGID
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - /tm:/tm
       - /etc/fez/users:/etc/fez/users:ro

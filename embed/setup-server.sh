@@ -55,7 +55,6 @@ if [ "${MULTIUSER:-0}" = "1" ] && [ ! -s /etc/fez/admin-certs.pem ]; then
   chmod 644 /etc/fez/admin-certs.pem
 fi
 
-# Regenerate a pre-CA:TRUE cert too: macOS clients can't verify those at all.
 if [ ! -f /etc/fez/server-cert.pem ]; then
   echo "--- generating server certificate"
   openssl ecparam -name secp384r1 -genkey -noout -out /etc/fez/server-key.pem
@@ -71,10 +70,7 @@ else
   echo "--- keeping existing server certificate"
 fi
 
-# nginx runs as nobody, so the key must be readable by that uid and nobody
-# else. 65534 is nobody inside the container; the name on the host may differ.
-# Every run, not just when the certificate is generated, or an upgrade leaves
-# the old root-owned key behind and nginx cannot start.
+# nginx runs as nobody (65534 in alpine).
 chown 65534:65534 /etc/fez/server-key.pem
 chmod 400 /etc/fez/server-key.pem
 

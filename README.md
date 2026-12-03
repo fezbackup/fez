@@ -100,7 +100,7 @@ Time Machine
 your-server:443          nginx, requires your client certificate
      |
      v
-timemachine:445          Samba, Docker internal network only
+timemachine:4445         Samba, Docker internal network only
      |
      v
     /tm                  your backups on the server's disk

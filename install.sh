@@ -468,7 +468,6 @@ if [ "${MULTIUSER:-0}" = "1" ] && [ ! -s /etc/fez/admin-certs.pem ]; then
   chmod 644 /etc/fez/admin-certs.pem
 fi
 
-# Regenerate a pre-CA:TRUE cert too: macOS clients can't verify those at all.
 if [ ! -f /etc/fez/server-cert.pem ]; then
   echo "--- generating server certificate"
   openssl ecparam -name secp384r1 -genkey -noout -out /etc/fez/server-key.pem
@@ -484,10 +483,7 @@ else
   echo "--- keeping existing server certificate"
 fi
 
-# nginx runs as nobody, so the key must be readable by that uid and nobody
-# else. 65534 is nobody inside the container; the name on the host may differ.
-# Every run, not just when the certificate is generated, or an upgrade leaves
-# the old root-owned key behind and nginx cannot start.
+# nginx runs as nobody (65534 in alpine).
 chown 65534:65534 /etc/fez/server-key.pem
 chmod 400 /etc/fez/server-key.pem
 
@@ -515,7 +511,7 @@ stream {
     # Ensure the upstream name/IP reloads if it changes.
     resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;
     map $server_port $fez_samba {
-        default timemachine:445;
+        default timemachine:4445;
     }
 
     log_format fez_auth '$proxy_protocol_addr [$time_local] samba port=$server_port '
@@ -645,7 +641,7 @@ stream {
     # Ensure the upstream name/IP reloads if it changes.
     resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;
     map $server_port $fez_samba {
-        default timemachine:445;
+        default timemachine:4445;
     }
 
     log_format fez_auth '$remote_addr [$time_local] samba fp=$ssl_client_fingerprint '
@@ -1904,8 +1900,7 @@ mkdir -p /var/lib/samba/private /var/log/samba/cores /run/samba
 build_config() {
   tmp="$CONF.new"
 
-  # Copied verbatim from mbentley/timemachine: every fruit: line here is someone
-  # else's debugged Time Machine failure. Do not tidy.
+  # macOS-required settings and overrides. do not change.
   cat > "$tmp" <<'GLOBAL' || return 1
 [global]
    access based share enum = yes
@@ -1917,7 +1912,7 @@ build_config() {
    server min protocol = SMB2
    ntlm auth = no
    server role = standalone server
-   smb ports = 445
+   smb ports = 4445
    workgroup = WORKGROUP
    vfs objects = fruit streams_xattr
    fruit:aapl = yes
@@ -1972,7 +1967,6 @@ SHARE
     echo "--- share $SHARE_NAME at /tm/$TM_USERNAME uid $TM_UID"
   done
 
-  # Atomic, so smbd never reads a half-written config.
   mv "$tmp" "$CONF" || return 1
 }
 
@@ -2106,6 +2100,14 @@ services:
     restart: always
     logging: *fez-logging
     entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID # smbd forks per connection and becomes the share's user
+      - SETGID
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - /tm:/tm
       - /etc/fez/users:/etc/fez/users:ro
