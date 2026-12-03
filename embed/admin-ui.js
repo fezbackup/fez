@@ -681,7 +681,7 @@ ${pendingRows}
 ${Object.keys(LOG_SOURCES).map((n) => `<a href="/logs/${n}">${n}</a>`).join(' &middot; ')}</p>
 
 <h2>disable admin interface</h2>
-<p class="muted">To disable the local admin interface on <code>http://127.0.0.2:8443</code>:</p>
+<p class="muted">To disable the local admin interface on <code>http://127.0.0.2:8080</code>:</p>
 <pre>sudo launchctl bootout system/${ADMIN_LABEL}
 sudo launchctl disable system/${ADMIN_LABEL}</pre>
 `);

@@ -23,7 +23,7 @@ LAUNCHD_DIR="/Library/LaunchDaemons"
 TUNNEL_LABEL="com.fezbackup.tunnel"
 LOOPBACK_LABEL="com.fezbackup.loopback"
 ADMIN_LABEL="com.fezbackup.admin"
-ADMIN_LOCAL_PORT="8443"
+ADMIN_LOCAL_PORT="8080"
 LOG_FILE="/var/log/fez.log"
 
 # Save some mb, avoid backing up stuff no one wants.
@@ -1589,7 +1589,7 @@ ${pendingRows}
 ${Object.keys(LOG_SOURCES).map((n) => `<a href="/logs/${n}">${n}</a>`).join(' &middot; ')}</p>
 
 <h2>disable admin interface</h2>
-<p class="muted">To disable the local admin interface on <code>http://127.0.0.2:8443</code>:</p>
+<p class="muted">To disable the local admin interface on <code>http://127.0.0.2:8080</code>:</p>
 <pre>sudo launchctl bootout system/${ADMIN_LABEL}
 sudo launchctl disable system/${ADMIN_LABEL}</pre>
 `);
