@@ -147,8 +147,7 @@ function createShare(name, quota) {
   }
 
   log('created share', name, 'uid', uid);
-  // smb.conf and the Samba users are only built at boot, so the container has
-  // to be restarted entirely.
+  // The container rebuilds smb.conf and re-applies passwords on the nudge.
   poke('samba');
   return { name, uid, password };
 }

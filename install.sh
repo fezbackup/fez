@@ -1055,8 +1055,7 @@ function createShare(name, quota) {
   }
 
   log('created share', name, 'uid', uid);
-  // smb.conf and the Samba users are only built at boot, so the container has
-  // to be restarted entirely.
+  // The container rebuilds smb.conf and re-applies passwords on the nudge.
   poke('samba');
   return { name, uid, password };
 }
@@ -1892,11 +1891,18 @@ cat > /etc/fez/timemachine-entrypoint <<'TMENTRY'
 # Builds smb.conf from /etc/fez/users/*.conf, then runs smbd in the foreground.
 set -eu
 
+CONF=/etc/samba/smb.conf
+
 mkdir -p /var/lib/samba/private /var/log/samba/cores /run/samba
 
-# Copied verbatim from mbentley/timemachine: every fruit: line here is someone
-# else's debugged Time Machine failure. Do not tidy.
-cat > /etc/samba/smb.conf <<'GLOBAL'
+# Rebuilds smb.conf and syncs every share into samba. Safe to re-run: the new
+# config is swapped in atomically and passwords are re-applied every time.
+build_config() {
+  tmp="$CONF.new"
+
+  # Copied verbatim from mbentley/timemachine: every fruit: line here is someone
+  # else's debugged Time Machine failure. Do not tidy.
+  cat > "$tmp" <<'GLOBAL' || return 1
 [global]
    access based share enum = yes
    hide unreadable = yes
@@ -1921,26 +1927,30 @@ cat > /etc/samba/smb.conf <<'GLOBAL'
    fruit:delete_empty_adfiles = yes
 GLOBAL
 
-for conf in /etc/fez/users/*.conf; do
-  [ -e "$conf" ] || continue
-  unset TM_USERNAME TM_GROUPNAME TM_UID TM_GID PASSWORD SHARE_NAME VOLUME_SIZE_LIMIT
-  . "$conf"
-  TM_GROUPNAME="${TM_GROUPNAME:-${TM_USERNAME:-}}"
-  if [ -z "${TM_USERNAME:-}" ] || [ -z "${TM_UID:-}" ] || [ -z "${TM_GID:-}" ] \
-    || [ -z "${PASSWORD:-}" ] || [ -z "${SHARE_NAME:-}" ]; then
-    echo "ERROR: $conf is missing one of TM_USERNAME TM_UID TM_GID PASSWORD SHARE_NAME" >&2
-    exit 1
-  fi
+  for conf in /etc/fez/users/*.conf; do
+    [ -e "$conf" ] || continue
+    unset TM_USERNAME TM_GROUPNAME TM_UID TM_GID PASSWORD SHARE_NAME VOLUME_SIZE_LIMIT
+    . "$conf"
+    TM_GROUPNAME="${TM_GROUPNAME:-${TM_USERNAME:-}}"
+    if [ -z "${TM_USERNAME:-}" ] || [ -z "${TM_UID:-}" ] || [ -z "${TM_GID:-}" ] \
+      || [ -z "${PASSWORD:-}" ] || [ -z "${SHARE_NAME:-}" ]; then
+      echo "ERROR: $conf is missing one of TM_USERNAME TM_UID TM_GID PASSWORD SHARE_NAME" >&2
+      rm -f "$tmp"
+      return 1
+    fi
 
-  # The passdb lives in the container layer, so every start rebuilds it.
-  grep -q "^$TM_GROUPNAME:" /etc/group || addgroup -g "$TM_GID" "$TM_GROUPNAME"
-  id -u "$TM_USERNAME" > /dev/null 2>&1 || adduser -u "$TM_UID" \
-    -G "$TM_GROUPNAME" -h "/tm/$TM_USERNAME" -s /sbin/nologin -D "$TM_USERNAME"
-  smbpasswd -L -a -n "$TM_USERNAME" > /dev/null
-  smbpasswd -L -e -n "$TM_USERNAME" > /dev/null
-  printf '%s\n%s\n' "$PASSWORD" "$PASSWORD" | smbpasswd -L -s "$TM_USERNAME" > /dev/null
+    grep -q "^$TM_GROUPNAME:" /etc/group || addgroup -g "$TM_GID" "$TM_GROUPNAME" || return 1
+    id -u "$TM_USERNAME" > /dev/null 2>&1 || adduser -u "$TM_UID" \
+      -G "$TM_GROUPNAME" -h "/tm/$TM_USERNAME" -s /sbin/nologin -D "$TM_USERNAME" || return 1
 
-  cat >> /etc/samba/smb.conf <<SHARE
+    # -a fails when the user is already in the passdb, which a reload expects.
+    smbpasswd -L -a -n "$TM_USERNAME" > /dev/null 2>&1 || true
+    smbpasswd -L -e -n "$TM_USERNAME" > /dev/null || return 1
+    # Unconditional, so a rotated share password lands without a restart.
+    printf '%s\n%s\n' "$PASSWORD" "$PASSWORD" \
+      | smbpasswd -L -s "$TM_USERNAME" > /dev/null || return 1
+
+    cat >> "$tmp" <<SHARE || return 1
 
 [$SHARE_NAME]
    path = /tm/$TM_USERNAME
@@ -1950,13 +1960,19 @@ for conf in /etc/fez/users/*.conf; do
    vfs objects = fruit streams_xattr
    fruit:time machine = yes
 SHARE
-  # Empty means no quota; admin-ui allows "500 G" but samba wants no space.
-  LIMIT="$(printf '%s' "${VOLUME_SIZE_LIMIT:-}" | tr -d ' ')"
-  if [ -n "$LIMIT" ]; then
-    echo "   fruit:time machine max size = $LIMIT" >> /etc/samba/smb.conf
-  fi
-  echo "--- share $SHARE_NAME at /tm/$TM_USERNAME uid $TM_UID"
-done
+    # Empty means no quota; admin-ui allows "500 G" but samba wants no space.
+    LIMIT="$(printf '%s' "${VOLUME_SIZE_LIMIT:-}" | tr -d ' ')"
+    if [ -n "$LIMIT" ]; then
+      echo "   fruit:time machine max size = $LIMIT" >> "$tmp" || return 1
+    fi
+    echo "--- share $SHARE_NAME at /tm/$TM_USERNAME uid $TM_UID"
+  done
+
+  # Atomic, so smbd never reads a half-written config.
+  mv "$tmp" "$CONF" || return 1
+}
+
+build_config || exit 1
 
 # Without xattrs Time Machine corrupts backups quietly, so say so loudly.
 if touch /tm/.xattr-test 2> /dev/null; then
@@ -1967,11 +1983,22 @@ else
   echo "WARNING: /tm is not writable" >&2
 fi
 
-# Replaces the s6 reload service: admin-ui pokes the fifo, samba restarts.
+# admin-ui pokes the fifo when a share is added or its password rotates. Rebuild
+# and SIGHUP smbd instead of restarting, so backups in flight are not dropped.
 if [ -p /signals/samba ]; then
   (
     exec 3<> /signals/samba
-    while read -r _ <&3; do kill 1; done
+    while read -r _ <&3; do
+      if build_config; then
+        if kill -HUP 1; then
+          echo "--- smb.conf reloaded"
+        else
+          echo "WARNING: could not signal smbd to reload" >&2
+        fi
+      else
+        echo "WARNING: nudge ignored, smb.conf left as it was" >&2
+      fi
+    done
   ) &
 fi
 
@@ -2174,12 +2201,12 @@ docker compose up -d --build
 # SIGHUP to not drop existing connections.
 docker compose kill -s HUP tls > /dev/null 2>&1 || true
 
-# Samba only builds smb.conf when the container boots, so bounce just in case.
+# A container started just now already has the share; one that was already
+# running needs the nudge. The fifo blocks on no reader, so cap the wait.
 if [ "$SHARE_CREATED" = "1" ]; then
-  echo "--- restarting Samba to pick up '$SHARE'"
-  docker compose restart timemachine > /dev/null 2>&1 || true
-  # Wait a beat to let samba bind
-  sleep 3
+  echo "--- reloading Samba for '$SHARE'"
+  timeout 5 sh -c 'printf "\n" > /etc/fez/signals/samba' \
+    || echo "--- no reader on the fifo; samba will pick it up on next start"
 fi
 
 echo "--- server ready"

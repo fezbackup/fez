@@ -198,12 +198,12 @@ docker compose up -d --build
 # SIGHUP to not drop existing connections.
 docker compose kill -s HUP tls > /dev/null 2>&1 || true
 
-# Samba only builds smb.conf when the container boots, so bounce just in case.
+# A container started just now already has the share; one that was already
+# running needs the nudge. The fifo blocks on no reader, so cap the wait.
 if [ "$SHARE_CREATED" = "1" ]; then
-  echo "--- restarting Samba to pick up '$SHARE'"
-  docker compose restart timemachine > /dev/null 2>&1 || true
-  # Wait a beat to let samba bind
-  sleep 3
+  echo "--- reloading Samba for '$SHARE'"
+  timeout 5 sh -c 'printf "\n" > /etc/fez/signals/samba' \
+    || echo "--- no reader on the fifo; samba will pick it up on next start"
 fi
 
 echo "--- server ready"
