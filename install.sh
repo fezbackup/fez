@@ -46,6 +46,7 @@ SERVER_ONLY="0"
 LOCAL="0"
 UNINSTALL="0"
 ENROLL_CODE=""
+ENROLL_SNI=""
 EXPECTED_FINGERPRINT=""
 # Separate from the value: admin-ui bakes a default into the copy it serves.
 FINGERPRINT_GIVEN="0"
@@ -107,6 +108,9 @@ Options:
       --uninstall     Undo everything on this Mac: the tunnels, /etc/fez, the
                       loopback alias and the logs. Leaves the server and the
                       backups on it alone.
+      --enroll-sni    The hostname prefix that reaches the enrollment
+                      endpoint. Already built into the script the admin page
+                      serves; only needed with a copy from elsewhere.
       --fingerprint   Require the server certificate to match this SHA-256
                       fingerprint rather than trusting whatever answers.
       --help          Show this message
@@ -145,6 +149,7 @@ parse_args() {
       --enroll) ENROLL_CODE="${2:-}"; shift 2 ;;
       --share) SHARE_NAME="${2:-}"; shift 2 ;;
       --tls-port) REMOTE_TLS_PORT="${2:-}"; shift 2 ;;
+      --enroll-sni) ENROLL_SNI="${2:-}"; shift 2 ;;
       --fingerprint) EXPECTED_FINGERPRINT="${2:-}"; FINGERPRINT_GIVEN="1"; shift 2 ;;
       --help) usage; exit 0 ;;
       -*) die "unknown option: $1 (try --help)" ;;
@@ -229,6 +234,11 @@ parse_args() {
       *[!a-f0-9]*) die "that invitation code has characters it should not; it is 32 letters a-f and digits" ;;
     esac
     [ "${#ENROLL_CODE}" = "32" ] || die "that invitation code is ${#ENROLL_CODE} characters, it should be 32"
+  fi
+
+  # Only clients given this prefix reach the enrollment endpoint at all.
+  if [ -n "$ENROLL_SNI" ]; then
+    PUBLIC_NAME="$ENROLL_SNI.$PUBLIC_NAME"
   fi
 
   # The share name is also a Unix username on the server.
@@ -479,6 +489,13 @@ fi
 chown 65534:65534 /etc/fez/server-key.pem
 chmod 400 /etc/fez/server-key.pem
 
+# Gates the enrollment endpoint; generated once so old installers keep working.
+if [ ! -s /etc/fez/enroll-sni ]; then
+  openssl rand -hex 8 > /etc/fez/enroll-sni
+  chmod 600 /etc/fez/enroll-sni
+fi
+ENROLL_SNI="$(cat /etc/fez/enroll-sni)"
+
 echo "--- writing nginx configuration"
 if [ "${MULTIUSER:-0}" = "1" ]; then
   cat > /etc/fez/nginx.conf.template <<'NGINX'
@@ -511,7 +528,7 @@ stream {
     map $ssl_preread_server_name $fez_backend {
         default             "";
         fez.internal        127.0.0.1:8445;
-        public.fez.internal 127.0.0.1:8446;
+        ${FEZ_ENROLL_SNI}.public.fez.internal 127.0.0.1:8446;
         admin.fez.internal  127.0.0.1:8447;
     }
     server {
@@ -908,6 +925,7 @@ const DATA_DIR = process.env.TM_DATA_DIR || '/tm';
 const INSTALLER = process.env.FEZ_INSTALLER || '/app/install.sh';
 const SERVER_CERT = process.env.FEZ_SERVER_CERT || path.join(CONF_DIR, 'server-cert.pem');
 const ENROLL_QUEUE = process.env.ENROLL_QUEUE || 'http://enroll-queue:8001';
+const ENROLL_SNI = process.env.ENROLL_SNI || '';
 const ENROLL_FILE = process.env.ENROLL_FILE || path.join(CONF_DIR, 'enrollments.json');
 const ENROLL_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const DOCKER_LOGS = process.env.DOCKER_LOG_DIR || '/var/lib/docker/containers';
@@ -1509,9 +1527,8 @@ async function renderHome(error) {
     const note = lastInvite.kind === 'replacement'
       ? `<p class="muted">Remember to revoke any old client certificates under <strong>allowed clients</strong>.</p>`
       : '';
-    const pin = lastInvite.pin
-      ? ` \\
-  --fingerprint ${escapeHtml(lastInvite.pin)}` : '';
+    const pin = lastInvite.pin ? ` \\\n  --fingerprint ${escapeHtml(lastInvite.pin)}` : '';
+    const sni = ENROLL_SNI ? ` \\\n  --enroll-sni ${escapeHtml(ENROLL_SNI)}` : '';
     const body = lastInvite.code
       ? `<p><a href="/install.sh?invite=${escapeHtml(idOf(lastInvite.code))}" download>download
       ${who}'s install.sh</a> and send it over. The server address, the certificate
@@ -1522,7 +1539,7 @@ async function renderHome(error) {
       <p class="muted">The invitation works only once, and expires on
       ${new Date(lastInvite.expiresAt).toISOString().slice(0, 10)}. With a copy of
       install.sh from anywhere else, the command is:</p>
-      <pre>bash ~/Downloads/install.sh --server ${escapeHtml(lastInvite.server)} --enroll ${escapeHtml(lastInvite.code)}${pin}</pre>`
+      <pre>bash ~/Downloads/install.sh --server ${escapeHtml(lastInvite.server)} --enroll ${escapeHtml(lastInvite.code)}${pin}${sni}</pre>`
       : lastInvite.kind === 'password'
       ? `<pre>Share password: ${escapeHtml(lastInvite.password)}</pre>
       <p class="muted">Type this into Finder when mounting the share.`
@@ -1611,6 +1628,7 @@ function bakeInstaller(body, code) {
   const values = {
     SSH_HOST: serverAddress(),
     EXPECTED_FINGERPRINT: serverFingerprint() || '',
+    ENROLL_SNI,
     ENROLL_CODE: code || '',
   };
   for (const [name, value] of Object.entries(values)) {
@@ -2011,6 +2029,7 @@ if [ "${MULTIUSER:-0}" = "1" ]; then
     environment:
       - ENROLL_QUEUE=http://enroll-queue:8001
       - SERVER_ADDRESS=${HOST_ADDR}
+      - ENROLL_SNI=${ENROLL_SNI}
     volumes:
       - /etc/fez/admin-ui.js:/app/admin-ui.js:ro
       - /etc/fez/install.sh:/app/install.sh:ro
@@ -2053,6 +2072,7 @@ ${TLS_DEPENDS}
       - NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1
       # Use /tmp, as we are running as "nobody".
       - NGINX_ENVSUBST_OUTPUT_DIR=/tmp
+      - FEZ_ENROLL_SNI=${ENROLL_SNI}
     command: ["nginx", "-c", "/tmp/nginx.conf", "-g", "daemon off;"]
     tmpfs:
       - /tmp

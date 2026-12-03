@@ -46,6 +46,7 @@ SERVER_ONLY="0"
 LOCAL="0"
 UNINSTALL="0"
 ENROLL_CODE=""
+ENROLL_SNI=""
 EXPECTED_FINGERPRINT=""
 # Separate from the value: admin-ui bakes a default into the copy it serves.
 FINGERPRINT_GIVEN="0"
@@ -107,6 +108,9 @@ Options:
       --uninstall     Undo everything on this Mac: the tunnels, /etc/fez, the
                       loopback alias and the logs. Leaves the server and the
                       backups on it alone.
+      --enroll-sni    The hostname prefix that reaches the enrollment
+                      endpoint. Already built into the script the admin page
+                      serves; only needed with a copy from elsewhere.
       --fingerprint   Require the server certificate to match this SHA-256
                       fingerprint rather than trusting whatever answers.
       --help          Show this message
@@ -145,6 +149,7 @@ parse_args() {
       --enroll) ENROLL_CODE="${2:-}"; shift 2 ;;
       --share) SHARE_NAME="${2:-}"; shift 2 ;;
       --tls-port) REMOTE_TLS_PORT="${2:-}"; shift 2 ;;
+      --enroll-sni) ENROLL_SNI="${2:-}"; shift 2 ;;
       --fingerprint) EXPECTED_FINGERPRINT="${2:-}"; FINGERPRINT_GIVEN="1"; shift 2 ;;
       --help) usage; exit 0 ;;
       -*) die "unknown option: $1 (try --help)" ;;
@@ -229,6 +234,11 @@ parse_args() {
       *[!a-f0-9]*) die "that invitation code has characters it should not; it is 32 letters a-f and digits" ;;
     esac
     [ "${#ENROLL_CODE}" = "32" ] || die "that invitation code is ${#ENROLL_CODE} characters, it should be 32"
+  fi
+
+  # Only clients given this prefix reach the enrollment endpoint at all.
+  if [ -n "$ENROLL_SNI" ]; then
+    PUBLIC_NAME="$ENROLL_SNI.$PUBLIC_NAME"
   fi
 
   # The share name is also a Unix username on the server.

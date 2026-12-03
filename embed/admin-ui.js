@@ -19,6 +19,7 @@ const DATA_DIR = process.env.TM_DATA_DIR || '/tm';
 const INSTALLER = process.env.FEZ_INSTALLER || '/app/install.sh';
 const SERVER_CERT = process.env.FEZ_SERVER_CERT || path.join(CONF_DIR, 'server-cert.pem');
 const ENROLL_QUEUE = process.env.ENROLL_QUEUE || 'http://enroll-queue:8001';
+const ENROLL_SNI = process.env.ENROLL_SNI || '';
 const ENROLL_FILE = process.env.ENROLL_FILE || path.join(CONF_DIR, 'enrollments.json');
 const ENROLL_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const DOCKER_LOGS = process.env.DOCKER_LOG_DIR || '/var/lib/docker/containers';
@@ -620,9 +621,8 @@ async function renderHome(error) {
     const note = lastInvite.kind === 'replacement'
       ? `<p class="muted">Remember to revoke any old client certificates under <strong>allowed clients</strong>.</p>`
       : '';
-    const pin = lastInvite.pin
-      ? ` \\
-  --fingerprint ${escapeHtml(lastInvite.pin)}` : '';
+    const pin = lastInvite.pin ? ` \\\n  --fingerprint ${escapeHtml(lastInvite.pin)}` : '';
+    const sni = ENROLL_SNI ? ` \\\n  --enroll-sni ${escapeHtml(ENROLL_SNI)}` : '';
     const body = lastInvite.code
       ? `<p><a href="/install.sh?invite=${escapeHtml(idOf(lastInvite.code))}" download>download
       ${who}'s install.sh</a> and send it over. The server address, the certificate
@@ -633,7 +633,7 @@ async function renderHome(error) {
       <p class="muted">The invitation works only once, and expires on
       ${new Date(lastInvite.expiresAt).toISOString().slice(0, 10)}. With a copy of
       install.sh from anywhere else, the command is:</p>
-      <pre>bash ~/Downloads/install.sh --server ${escapeHtml(lastInvite.server)} --enroll ${escapeHtml(lastInvite.code)}${pin}</pre>`
+      <pre>bash ~/Downloads/install.sh --server ${escapeHtml(lastInvite.server)} --enroll ${escapeHtml(lastInvite.code)}${pin}${sni}</pre>`
       : lastInvite.kind === 'password'
       ? `<pre>Share password: ${escapeHtml(lastInvite.password)}</pre>
       <p class="muted">Type this into Finder when mounting the share.`
@@ -722,6 +722,7 @@ function bakeInstaller(body, code) {
   const values = {
     SSH_HOST: serverAddress(),
     EXPECTED_FINGERPRINT: serverFingerprint() || '',
+    ENROLL_SNI,
     ENROLL_CODE: code || '',
   };
   for (const [name, value] of Object.entries(values)) {

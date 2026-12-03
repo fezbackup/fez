@@ -78,6 +78,7 @@ Options:
       --uninstall     Undo everything on this Mac: the tunnels, /etc/fez, the
                       loopback alias and the logs. Leaves the server and the
                       backups on it alone.
+      --enroll-sni    The hostname prefix that reaches the enrollment endpoint.
       --fingerprint   Require the server certificate to match this SHA-256
                       fingerprint rather than trusting whatever answers.
       --help          Show this message
@@ -110,9 +111,9 @@ With `--multiuser` there are two more containers on that same port, routed via S
 ```
 your-server:443                nginx (nginx:alpine)
      |
-     +-- fez.internal          your client certificate  -> Samba (mbentley/timemachine:smb)
-     +-- public.fez.internal   no certificate           -> enrollment API (node:22-alpine)
-     +-- admin.fez.internal    an admin certificate     -> admin page (node:22-alpine)
+     +-- fez.internal              your client certificate  -> Samba (mbentley/timemachine:smb)
+     +-- <PIN>.public.fez.internal no certificate     -> enrollment API (node:22-alpine)
+     +-- admin.fez.internal        an admin certificate     -> admin page (node:22-alpine)
 ```
 
 ## Keeping it updated

@@ -41,6 +41,7 @@
     environment:
       - ENROLL_QUEUE=http://enroll-queue:8001
       - SERVER_ADDRESS=${HOST_ADDR}
+      - ENROLL_SNI=${ENROLL_SNI}
     volumes:
       - /etc/fez/admin-ui.js:/app/admin-ui.js:ro
       - /etc/fez/install.sh:/app/install.sh:ro

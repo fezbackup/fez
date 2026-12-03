@@ -76,6 +76,13 @@ fi
 chown 65534:65534 /etc/fez/server-key.pem
 chmod 400 /etc/fez/server-key.pem
 
+# Gates the enrollment endpoint; generated once so old installers keep working.
+if [ ! -s /etc/fez/enroll-sni ]; then
+  openssl rand -hex 8 > /etc/fez/enroll-sni
+  chmod 600 /etc/fez/enroll-sni
+fi
+ENROLL_SNI="$(cat /etc/fez/enroll-sni)"
+
 echo "--- writing nginx configuration"
 if [ "${MULTIUSER:-0}" = "1" ]; then
   cat > /etc/fez/nginx.conf.template <<'NGINX'
