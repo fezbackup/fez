@@ -109,11 +109,11 @@ timemachine:445          Samba, Docker internal network only
 With `--multiuser` there are two more containers on that same port, routed via SNI:
 
 ```
-your-server:443                nginx (nginx:alpine)
+your-server:443                nginx (alpine + nginx)
      |
-     +-- fez.internal              your client certificate  -> Samba (alpine + samba, built here)
-     +-- <PIN>.public.fez.internal no certificate     -> enrollment API (node:22-alpine)
-     +-- admin.fez.internal        an admin certificate     -> admin page (node:22-alpine)
+     +-- fez.internal              your client certificate  -> Samba (alpine + samba)
+     +-- <PIN>.public.fez.internal no certificate     -> enrollment API (alpine + nodejs)
+     +-- admin.fez.internal        an admin certificate     -> admin page (alpine + nodejs)
 ```
 
 ## Keeping it updated

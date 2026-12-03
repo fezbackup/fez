@@ -140,10 +140,10 @@ fi
 cat > /etc/fez/timemachine-entrypoint <<'TMENTRY'
 @@EMBED:timemachine-entrypoint@@
 TMENTRY
-cat > /etc/fez/nginx-reload.sh <<'RELOADNGINX'
-@@EMBED:nginx-reload.sh@@
-RELOADNGINX
-chmod 755 /etc/fez/timemachine-entrypoint /etc/fez/nginx-reload.sh
+cat > /etc/fez/nginx-entrypoint <<'NGINXENTRY'
+@@EMBED:nginx-entrypoint@@
+NGINXENTRY
+chmod 755 /etc/fez/timemachine-entrypoint /etc/fez/nginx-entrypoint
 
 # Empty on purpose: the inline dockerfile copies nothing.
 mkdir -p /etc/fez/build

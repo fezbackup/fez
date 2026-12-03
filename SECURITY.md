@@ -38,7 +38,7 @@ d. Vulnerability in fez's Samba stack. This is entirely possible and probably a 
 
 e. Separate server-side compromise of Linux host. In the install guide, I recommend turning ssh off, which leaves the server with no externally-bound services besides the one exposed nginx port.
 
-f. Supply chain compromise on the server-side software. Every server-side container comes from an official image: `nginx:alpine`, `node:22-alpine`, and the Samba container, which is built on the server from `alpine` with samba installed from Alpine's own package repository. No third-party images are pulled.
+f. Supply chain compromise on the server-side software. Every server-side container is built on the server from the official `alpine` image, with nginx, samba and nodejs installed from Alpine's own package repository.
 
 #### T2. Network MITM of fez client->server communication.
 

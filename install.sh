@@ -501,8 +501,10 @@ ENROLL_SNI="$(cat /etc/fez/enroll-sni)"
 echo "--- writing nginx configuration"
 if [ "${MULTIUSER:-0}" = "1" ]; then
   cat > /etc/fez/nginx.conf.template <<'NGINX'
+load_module /usr/lib/nginx/modules/ngx_stream_module.so;
+
 worker_processes auto;
-error_log /var/log/nginx/error.log warn;
+error_log stderr warn;
 pid /tmp/nginx.pid;
 
 events {
@@ -537,7 +539,7 @@ stream {
         listen 8443;
         ssl_preread on;
         # Public traffic stays out of the logs.
-        error_log /var/log/nginx/error.log crit;
+        error_log stderr crit;
         # Otherwise every log line below says 127.0.0.1.
         proxy_protocol on;
         proxy_pass $fez_backend;
@@ -549,7 +551,7 @@ stream {
     # fez.internal: the normal samba server.
     server {
         listen 127.0.0.1:8445 ssl proxy_protocol;
-        access_log /var/log/nginx/access.log fez_auth if=$fez_authed;
+        access_log /dev/stdout fez_auth if=$fez_authed;
 
         ssl_certificate     /etc/fez/server-cert.pem;
         ssl_certificate_key /etc/fez/server-key.pem;
@@ -591,7 +593,7 @@ http {
     # public.fez.internal: enrollment.
     server {
         listen 127.0.0.1:8446 ssl proxy_protocol;
-        access_log /var/log/nginx/access.log fez_http if=$fez_changes;
+        access_log /dev/stdout fez_http if=$fez_changes;
 
         ssl_certificate     /etc/fez/server-cert.pem;
         ssl_certificate_key /etc/fez/server-key.pem;
@@ -610,7 +612,7 @@ http {
     # admin.fez.internal: for managing shares.
     server {
         listen 127.0.0.1:8447 ssl proxy_protocol;
-        access_log /var/log/nginx/access.log fez_http;
+        access_log /dev/stdout fez_http;
 
         ssl_certificate     /etc/fez/server-cert.pem;
         ssl_certificate_key /etc/fez/server-key.pem;
@@ -629,8 +631,10 @@ http {
 NGINX
 else
   cat > /etc/fez/nginx.conf.template <<'NGINX'
+load_module /usr/lib/nginx/modules/ngx_stream_module.so;
+
 worker_processes auto;
-error_log /var/log/nginx/error.log warn;
+error_log stderr warn;
 pid /tmp/nginx.pid;
 
 events {
@@ -657,7 +661,7 @@ stream {
     # The samba server.
     server {
         listen 8443 ssl;
-        access_log /var/log/nginx/access.log fez_auth if=$fez_authed;
+        access_log /dev/stdout fez_auth if=$fez_authed;
         ssl_certificate     /etc/fez/server-cert.pem;
         ssl_certificate_key /etc/fez/server-key.pem;
         ssl_protocols       TLSv1.2 TLSv1.3;
@@ -2007,20 +2011,55 @@ exec smbd --foreground --no-process-group --debug-stdout \
   --option="log file=/dev/stdout" \
   --option="max log size=0"
 TMENTRY
-cat > /etc/fez/nginx-reload.sh <<'RELOADNGINX'
+cat > /etc/fez/nginx-entrypoint <<'NGINXENTRY'
 #!/bin/sh
-# Reloads nginx when admin-ui writes the fifo; same container, so nginx stays pid 1.
-[ -p /signals/nginx ] || exit 0
 
-# 3<> keeps a reader and a writer open, so no write is ever lost or blocked.
-(
-  exec 3<> /signals/nginx
-  while read -r _ <&3; do
-    nginx -s reload -c /tmp/nginx.conf
-  done
-) &
-RELOADNGINX
-chmod 755 /etc/fez/timemachine-entrypoint /etc/fez/nginx-reload.sh
+# Renders nginx.conf from the template, then runs nginx in the foreground.
+set -eu
+
+TEMPLATE=/etc/fez/nginx.conf.template
+CONF=/tmp/nginx.conf
+
+render() {
+  # Pull local DNS servers from resolv.conf, if present.
+  resolvers="$(awk '/^nameserver/ { printf "%s ", $2 }' /etc/resolv.conf)"
+  resolvers="${resolvers% }"
+  # Docker's embedded DNS, if resolv.conf said nothing useful.
+  [ -n "$resolvers" ] || resolvers="127.0.0.11"
+  sed -e "s|\${NGINX_LOCAL_RESOLVERS}|$resolvers|g" \
+      -e "s|\${FEZ_ENROLL_SNI}|${FEZ_ENROLL_SNI:-}|g" \
+      "$TEMPLATE" > "$CONF.new" || return 1
+  nginx -t -c "$CONF.new" > /dev/null 2>&1 || return 1
+  mv "$CONF.new" "$CONF" || return 1
+}
+
+if ! render; then
+  echo "ERROR: nginx rejected the generated configuration:" >&2
+  nginx -t -c "$CONF.new" || true
+  exit 1
+fi
+
+# admin-ui pokes the fifo after it changes any trusted client certificates.
+if [ -p /signals/nginx ]; then
+  (
+    exec 3<> /signals/nginx
+    while read -r _ <&3; do
+      if render; then
+        if kill -HUP 1; then
+          echo "--- nginx reloaded"
+        else
+          echo "WARNING: could not signal nginx to reload" >&2
+        fi
+      else
+        echo "WARNING: nudge ignored, nginx.conf left as it was" >&2
+      fi
+    done
+  ) &
+fi
+
+exec nginx -c "$CONF" -g 'daemon off;'
+NGINXENTRY
+chmod 755 /etc/fez/timemachine-entrypoint /etc/fez/nginx-entrypoint
 
 # Empty on purpose: the inline dockerfile copies nothing.
 mkdir -p /etc/fez/build
@@ -2084,7 +2123,12 @@ if [ "${MULTIUSER:-0}" = "1" ]; then
 
   # Unauthenticated internet-facing endpoint for enroll codes.
   enroll-queue:
-    image: node:22-alpine
+    image: fez-node:local
+    build:
+      context: ./build
+      dockerfile_inline: |
+        FROM alpine:3.24
+        RUN apk add --no-cache nodejs
     container_name: fez-enroll-queue
     hostname: enroll-queue
     restart: always
@@ -2105,7 +2149,9 @@ if [ "${MULTIUSER:-0}" = "1" ]; then
   # Requires an admin cert to access, very privileged. Writes share config
   # owns directories under /tm for other uids, and signals the other containers.
   admin-ui:
-    image: node:22-alpine
+    # The same image enroll-queue builds; never pulled, so a missing one fails.
+    image: fez-node:local
+    pull_policy: never
     container_name: fez-admin-ui
     hostname: admin-ui
     restart: always
@@ -2148,7 +2194,12 @@ fi
 
 cat >> /etc/fez/docker-compose.yml <<COMPOSE
   tls:
-    image: nginx:alpine
+    image: fez-tls:local
+    build:
+      context: ./build
+      dockerfile_inline: |
+        FROM alpine:3.24
+        RUN apk add --no-cache nginx nginx-mod-stream
     container_name: fez-tls
     hostname: tls
     restart: always
@@ -2163,20 +2214,16 @@ ${TLS_DEPENDS}
     security_opt:
       - no-new-privileges:true
     environment:
-      # Exports NGINX_LOCAL_RESOLVERS from the container's resolv.conf.
-      - NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1
-      # Use /tmp, as we are running as "nobody".
-      - NGINX_ENVSUBST_OUTPUT_DIR=/tmp
       - FEZ_ENROLL_SNI=${ENROLL_SNI}
-    command: ["nginx", "-c", "/tmp/nginx.conf", "-g", "daemon off;"]
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
     tmpfs:
       - /tmp
     ports:
       - "${TLS_PORT}:8443"
     volumes:
-      - /etc/fez/nginx.conf.template:/etc/nginx/templates/nginx.conf.template:ro
+      - /etc/fez/nginx.conf.template:/etc/fez/nginx.conf.template:ro
+      - /etc/fez/nginx-entrypoint:/entrypoint.sh:ro
       # Reloads nginx when admin-ui pokes the fifo.
-      - /etc/fez/nginx-reload.sh:/docker-entrypoint.d/99-fez-reload.sh:ro
       - /etc/fez/signals/nginx:/signals/nginx
       - /etc/fez/server-cert.pem:/etc/fez/server-cert.pem:ro
       - /etc/fez/server-key.pem:/etc/fez/server-key.pem:ro

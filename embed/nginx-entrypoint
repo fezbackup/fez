@@ -1,0 +1,46 @@
+#!/bin/sh
+
+# Renders nginx.conf from the template, then runs nginx in the foreground.
+set -eu
+
+TEMPLATE=/etc/fez/nginx.conf.template
+CONF=/tmp/nginx.conf
+
+render() {
+  # Pull local DNS servers from resolv.conf, if present.
+  resolvers="$(awk '/^nameserver/ { printf "%s ", $2 }' /etc/resolv.conf)"
+  resolvers="${resolvers% }"
+  # Docker's embedded DNS, if resolv.conf said nothing useful.
+  [ -n "$resolvers" ] || resolvers="127.0.0.11"
+  sed -e "s|\${NGINX_LOCAL_RESOLVERS}|$resolvers|g" \
+      -e "s|\${FEZ_ENROLL_SNI}|${FEZ_ENROLL_SNI:-}|g" \
+      "$TEMPLATE" > "$CONF.new" || return 1
+  nginx -t -c "$CONF.new" > /dev/null 2>&1 || return 1
+  mv "$CONF.new" "$CONF" || return 1
+}
+
+if ! render; then
+  echo "ERROR: nginx rejected the generated configuration:" >&2
+  nginx -t -c "$CONF.new" || true
+  exit 1
+fi
+
+# admin-ui pokes the fifo after it changes any trusted client certificates.
+if [ -p /signals/nginx ]; then
+  (
+    exec 3<> /signals/nginx
+    while read -r _ <&3; do
+      if render; then
+        if kill -HUP 1; then
+          echo "--- nginx reloaded"
+        else
+          echo "WARNING: could not signal nginx to reload" >&2
+        fi
+      else
+        echo "WARNING: nudge ignored, nginx.conf left as it was" >&2
+      fi
+    done
+  ) &
+fi
+
+exec nginx -c "$CONF" -g 'daemon off;'
