@@ -326,8 +326,8 @@ extendedKeyUsage = clientAuth
 subjectKeyIdentifier = hash
 CLIENTCNF
 
-  "$OPENSSL" ecparam -name prime256v1 -genkey -noout -out "$WORK_DIR/client-key.pem"
-  "$OPENSSL" req -new -x509 -config "$WORK_DIR/client.cnf" \
+  "$OPENSSL" ecparam -name secp384r1 -genkey -noout -out "$WORK_DIR/client-key.pem"
+  "$OPENSSL" req -new -x509 -sha384 -config "$WORK_DIR/client.cnf" \
     -key "$WORK_DIR/client-key.pem" -out "$WORK_DIR/client-cert.pem" -days 3650
 
   sudo mkdir -p "$CONF_DIR"
@@ -459,8 +459,8 @@ fi
 # Regenerate a pre-CA:TRUE cert too: macOS clients can't verify those at all.
 if [ ! -f /etc/fez/server-cert.pem ]; then
   echo "--- generating server certificate"
-  openssl ecparam -name prime256v1 -genkey -noout -out /etc/fez/server-key.pem
-  openssl req -new -x509 -key /etc/fez/server-key.pem \
+  openssl ecparam -name secp384r1 -genkey -noout -out /etc/fez/server-key.pem
+  openssl req -new -x509 -sha384 -key /etc/fez/server-key.pem \
     -out /etc/fez/server-cert.pem -days 3650 -subj "/CN=localhost" \
     -addext "basicConstraints=critical,CA:TRUE" \
     -addext "keyUsage=critical,digitalSignature,keyCertSign" \

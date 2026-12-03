@@ -56,8 +56,8 @@ fi
 # Regenerate a pre-CA:TRUE cert too: macOS clients can't verify those at all.
 if [ ! -f /etc/fez/server-cert.pem ]; then
   echo "--- generating server certificate"
-  openssl ecparam -name prime256v1 -genkey -noout -out /etc/fez/server-key.pem
-  openssl req -new -x509 -key /etc/fez/server-key.pem \
+  openssl ecparam -name secp384r1 -genkey -noout -out /etc/fez/server-key.pem
+  openssl req -new -x509 -sha384 -key /etc/fez/server-key.pem \
     -out /etc/fez/server-cert.pem -days 3650 -subj "/CN=localhost" \
     -addext "basicConstraints=critical,CA:TRUE" \
     -addext "keyUsage=critical,digitalSignature,keyCertSign" \

@@ -326,8 +326,8 @@ extendedKeyUsage = clientAuth
 subjectKeyIdentifier = hash
 CLIENTCNF
 
-  "$OPENSSL" ecparam -name prime256v1 -genkey -noout -out "$WORK_DIR/client-key.pem"
-  "$OPENSSL" req -new -x509 -config "$WORK_DIR/client.cnf" \
+  "$OPENSSL" ecparam -name secp384r1 -genkey -noout -out "$WORK_DIR/client-key.pem"
+  "$OPENSSL" req -new -x509 -sha384 -config "$WORK_DIR/client.cnf" \
     -key "$WORK_DIR/client-key.pem" -out "$WORK_DIR/client-cert.pem" -days 3650
 
   sudo mkdir -p "$CONF_DIR"
