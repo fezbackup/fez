@@ -422,6 +422,7 @@ export DEBIAN_FRONTEND=noninteractive
 MISSING=""
 command -v docker > /dev/null 2>&1 || MISSING="$MISSING docker.io"
 docker compose version > /dev/null 2>&1 || MISSING="$MISSING docker-compose-v2"
+docker buildx version > /dev/null 2>&1 || MISSING="$MISSING docker-buildx"
 command -v openssl > /dev/null 2>&1 || MISSING="$MISSING openssl"
 
 if [ -n "$MISSING" ]; then
@@ -442,6 +443,7 @@ need() { echo "$1" >&2; exit 1; }
 command -v docker > /dev/null 2>&1 || need "docker is not installed; install it and re-run"
 docker compose version > /dev/null 2>&1 || need "the docker compose plugin is missing: apt-get install docker-compose-v2"
 docker info > /dev/null 2>&1 || need "docker is installed but not usable; is the daemon running?"
+docker buildx version > /dev/null 2>&1 || need "docker buildx is missing, and the samba image is built here: apt-get install docker-buildx"
 command -v openssl > /dev/null 2>&1 || need "openssl is missing: apt-get install openssl"
 
 # Create global directories and top-level configs.
@@ -1031,7 +1033,7 @@ function createShare(name, quota) {
     `SHARE_NAME=${name}`,
     `TM_UID=${uid}`,
     `TM_GID=${uid}`,
-    `VOLUME_SIZE_LIMIT=${quota || ''}`,
+    `VOLUME_SIZE_LIMIT='${quota || ''}'`,
     '',
   ].join('\n');
 
@@ -1885,19 +1887,99 @@ CONFFILE
   SHARE_CREATED=1
 fi
 
-# Samba's own smb.conf sends its log to a file, so override the launcher.
-cat > /etc/fez/smbd-run <<'SMBDRUN'
+cat > /etc/fez/timemachine-entrypoint <<'TMENTRY'
 #!/bin/sh
+# Builds smb.conf from /etc/fez/users/*.conf, then runs smbd in the foreground.
+set -eu
 
-# Replaces the image's /etc/s6/smbd/run to log to the docker stack.
-DEBUG_LEVEL="${DEBUG_LEVEL:-1}"
-exec /usr/sbin/smbd --foreground --no-process-group --debug-stdout \
-  --debuglevel="${DEBUG_LEVEL}" \
+mkdir -p /var/lib/samba/private /var/log/samba/cores /run/samba
+
+# Copied verbatim from mbentley/timemachine: every fruit: line here is someone
+# else's debugged Time Machine failure. Do not tidy.
+cat > /etc/samba/smb.conf <<'GLOBAL'
+[global]
+   access based share enum = yes
+   hide unreadable = yes
+   inherit permissions = no
+   load printers = no
+   max log size = 0
+   security = user
+   server min protocol = SMB2
+   ntlm auth = no
+   server role = standalone server
+   smb ports = 445
+   workgroup = WORKGROUP
+   vfs objects = fruit streams_xattr
+   fruit:aapl = yes
+   fruit:nfs_aces = no
+   fruit:model = TimeCapsule8,119
+   fruit:metadata = stream
+   fruit:veto_appledouble = no
+   fruit:posix_rename = yes
+   fruit:zero_file_id = yes
+   fruit:wipe_intentionally_left_blank_rfork = yes
+   fruit:delete_empty_adfiles = yes
+GLOBAL
+
+for conf in /etc/fez/users/*.conf; do
+  [ -e "$conf" ] || continue
+  unset TM_USERNAME TM_GROUPNAME TM_UID TM_GID PASSWORD SHARE_NAME VOLUME_SIZE_LIMIT
+  . "$conf"
+  TM_GROUPNAME="${TM_GROUPNAME:-${TM_USERNAME:-}}"
+  if [ -z "${TM_USERNAME:-}" ] || [ -z "${TM_UID:-}" ] || [ -z "${TM_GID:-}" ] \
+    || [ -z "${PASSWORD:-}" ] || [ -z "${SHARE_NAME:-}" ]; then
+    echo "ERROR: $conf is missing one of TM_USERNAME TM_UID TM_GID PASSWORD SHARE_NAME" >&2
+    exit 1
+  fi
+
+  # The passdb lives in the container layer, so every start rebuilds it.
+  grep -q "^$TM_GROUPNAME:" /etc/group || addgroup -g "$TM_GID" "$TM_GROUPNAME"
+  id -u "$TM_USERNAME" > /dev/null 2>&1 || adduser -u "$TM_UID" \
+    -G "$TM_GROUPNAME" -h "/tm/$TM_USERNAME" -s /sbin/nologin -D "$TM_USERNAME"
+  smbpasswd -L -a -n "$TM_USERNAME" > /dev/null
+  smbpasswd -L -e -n "$TM_USERNAME" > /dev/null
+  printf '%s\n%s\n' "$PASSWORD" "$PASSWORD" | smbpasswd -L -s "$TM_USERNAME" > /dev/null
+
+  cat >> /etc/samba/smb.conf <<SHARE
+
+[$SHARE_NAME]
+   path = /tm/$TM_USERNAME
+   inherit permissions = no
+   read only = no
+   valid users = $TM_USERNAME
+   vfs objects = fruit streams_xattr
+   fruit:time machine = yes
+SHARE
+  # Empty means no quota; admin-ui allows "500 G" but samba wants no space.
+  LIMIT="$(printf '%s' "${VOLUME_SIZE_LIMIT:-}" | tr -d ' ')"
+  if [ -n "$LIMIT" ]; then
+    echo "   fruit:time machine max size = $LIMIT" >> /etc/samba/smb.conf
+  fi
+  echo "--- share $SHARE_NAME at /tm/$TM_USERNAME uid $TM_UID"
+done
+
+# Without xattrs Time Machine corrupts backups quietly, so say so loudly.
+if touch /tm/.xattr-test 2> /dev/null; then
+  setfattr -n user.fez -v 1 /tm/.xattr-test 2> /dev/null \
+    || echo "WARNING: /tm cannot store xattrs; Time Machine backups may fail" >&2
+  rm -f /tm/.xattr-test
+else
+  echo "WARNING: /tm is not writable" >&2
+fi
+
+# Replaces the s6 reload service: admin-ui pokes the fifo, samba restarts.
+if [ -p /signals/samba ]; then
+  (
+    exec 3<> /signals/samba
+    while read -r _ <&3; do kill 1; done
+  ) &
+fi
+
+exec smbd --foreground --no-process-group --debug-stdout \
+  --debuglevel="${DEBUG_LEVEL:-1}" \
   --option="log file=/dev/stdout" \
-  --option="max log size=0" < /dev/null
-SMBDRUN
-chmod 755 /etc/fez/smbd-run
-
+  --option="max log size=0"
+TMENTRY
 cat > /etc/fez/nginx-reload.sh <<'RELOADNGINX'
 #!/bin/sh
 # Reloads nginx when admin-ui writes the fifo; same container, so nginx stays pid 1.
@@ -1911,16 +1993,10 @@ cat > /etc/fez/nginx-reload.sh <<'RELOADNGINX'
   done
 ) &
 RELOADNGINX
-cat > /etc/fez/samba-reload <<'RELOADSAMBA'
-#!/bin/sh
-# Ends s6-svscan when admin-ui writes the fifo, so the container restarts and
-# samba rebuilds smb.conf with the new share. s6 supervises this script.
-exec 3<> /signals/samba
-while read -r _ <&3; do
-  s6-svscanctl -t /etc/s6
-done
-RELOADSAMBA
-chmod 755 /etc/fez/nginx-reload.sh /etc/fez/samba-reload
+chmod 755 /etc/fez/timemachine-entrypoint /etc/fez/nginx-reload.sh
+
+# Empty on purpose: the inline dockerfile copies nothing.
+mkdir -p /etc/fez/build
 
 # Fifos, not files: a write blocks until the watcher reads it, and a write with
 # nothing listening fails at once instead of being lost.
@@ -1933,11 +2009,6 @@ chown 65534:65534 /etc/fez/signals/nginx
 chmod 622 /etc/fez/signals/nginx
 chown root:root /etc/fez/signals/samba
 chmod 600 /etc/fez/signals/samba
-
-# s6 leaves a service alone if its directory holds a file called "down", so an
-# empty file mounted into each one is enough to keep it from ever starting.
-: > /etc/fez/s6-down
-chmod 644 /etc/fez/s6-down
 
 echo "--- writing docker-compose.yml"
 
@@ -1955,31 +2026,28 @@ x-logging: &fez-logging
 
 services:
   timemachine:
-    image: mbentley/timemachine:smb
+    image: fez-timemachine:local
+    # Official alpine plus samba, nothing else. ./build holds only the context,
+    # as /etc/fez itself would ship the keys to the daemon.
+    build:
+      context: ./build
+      dockerfile_inline: |
+        FROM alpine:3.24
+        RUN apk add --no-cache samba-server samba-common-tools attr
+        RUN touch /etc/samba/lmhosts && rm -f /etc/samba/smb.conf
     container_name: fez-timemachine
     hostname: timemachine
     restart: always
     logging: *fez-logging
-    environment:
-      - EXTERNAL_CONF=/etc/timemachine-conf
-      - SET_PERMISSIONS=false
-      - HIDE_SHARES=yes
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
     volumes:
-      - /tm:/opt
-      - /etc/fez/users:/etc/timemachine-conf:ro
-      # Sends samba's log to stdout so docker compose logs handle them.
-      - /etc/fez/smbd-run:/etc/s6/smbd/run:ro
-      # Restarts the container when admin-ui pokes the fifo.
-      - /etc/fez/samba-reload:/etc/s6/reload/run:ro
+      - /tm:/tm
+      - /etc/fez/users:/etc/fez/users:ro
+      - /etc/fez/timemachine-entrypoint:/entrypoint.sh:ro
+      # Restarts samba when admin-ui pokes the fifo.
       - /etc/fez/signals/samba:/signals/samba
-      # Disable mDNS and NetBIOS, not used by us.
-      - /etc/fez/s6-down:/etc/s6/avahi/down:ro
-      - /etc/fez/s6-down:/etc/s6/dbus/down:ro
-      - /etc/fez/s6-down:/etc/s6/nmbd/down:ro
     tmpfs:
       - /run/samba
-      # Samba log files are capped and autorotated, keep them off our disk.
-      - /var/log/samba
     networks:
       - smb
 COMPOSE
@@ -2101,7 +2169,7 @@ chmod 600 /etc/fez/docker-compose.yml
 
 echo "--- starting containers"
 cd /etc/fez
-docker compose up -d
+docker compose up -d --build
 
 # SIGHUP to not drop existing connections.
 docker compose kill -s HUP tls > /dev/null 2>&1 || true

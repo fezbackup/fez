@@ -125,7 +125,7 @@ function createShare(name, quota) {
     `SHARE_NAME=${name}`,
     `TM_UID=${uid}`,
     `TM_GID=${uid}`,
-    `VOLUME_SIZE_LIMIT=${quota || ''}`,
+    `VOLUME_SIZE_LIMIT='${quota || ''}'`,
     '',
   ].join('\n');
 

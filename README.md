@@ -111,7 +111,7 @@ With `--multiuser` there are two more containers on that same port, routed via S
 ```
 your-server:443                nginx (nginx:alpine)
      |
-     +-- fez.internal              your client certificate  -> Samba (mbentley/timemachine:smb)
+     +-- fez.internal              your client certificate  -> Samba (alpine + samba, built here)
      +-- <PIN>.public.fez.internal no certificate     -> enrollment API (node:22-alpine)
      +-- admin.fez.internal        an admin certificate     -> admin page (node:22-alpine)
 ```

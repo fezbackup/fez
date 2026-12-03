@@ -1,0 +1,91 @@
+#!/bin/sh
+# Builds smb.conf from /etc/fez/users/*.conf, then runs smbd in the foreground.
+set -eu
+
+mkdir -p /var/lib/samba/private /var/log/samba/cores /run/samba
+
+# Copied verbatim from mbentley/timemachine: every fruit: line here is someone
+# else's debugged Time Machine failure. Do not tidy.
+cat > /etc/samba/smb.conf <<'GLOBAL'
+[global]
+   access based share enum = yes
+   hide unreadable = yes
+   inherit permissions = no
+   load printers = no
+   max log size = 0
+   security = user
+   server min protocol = SMB2
+   ntlm auth = no
+   server role = standalone server
+   smb ports = 445
+   workgroup = WORKGROUP
+   vfs objects = fruit streams_xattr
+   fruit:aapl = yes
+   fruit:nfs_aces = no
+   fruit:model = TimeCapsule8,119
+   fruit:metadata = stream
+   fruit:veto_appledouble = no
+   fruit:posix_rename = yes
+   fruit:zero_file_id = yes
+   fruit:wipe_intentionally_left_blank_rfork = yes
+   fruit:delete_empty_adfiles = yes
+GLOBAL
+
+for conf in /etc/fez/users/*.conf; do
+  [ -e "$conf" ] || continue
+  unset TM_USERNAME TM_GROUPNAME TM_UID TM_GID PASSWORD SHARE_NAME VOLUME_SIZE_LIMIT
+  . "$conf"
+  TM_GROUPNAME="${TM_GROUPNAME:-${TM_USERNAME:-}}"
+  if [ -z "${TM_USERNAME:-}" ] || [ -z "${TM_UID:-}" ] || [ -z "${TM_GID:-}" ] \
+    || [ -z "${PASSWORD:-}" ] || [ -z "${SHARE_NAME:-}" ]; then
+    echo "ERROR: $conf is missing one of TM_USERNAME TM_UID TM_GID PASSWORD SHARE_NAME" >&2
+    exit 1
+  fi
+
+  # The passdb lives in the container layer, so every start rebuilds it.
+  grep -q "^$TM_GROUPNAME:" /etc/group || addgroup -g "$TM_GID" "$TM_GROUPNAME"
+  id -u "$TM_USERNAME" > /dev/null 2>&1 || adduser -u "$TM_UID" \
+    -G "$TM_GROUPNAME" -h "/tm/$TM_USERNAME" -s /sbin/nologin -D "$TM_USERNAME"
+  smbpasswd -L -a -n "$TM_USERNAME" > /dev/null
+  smbpasswd -L -e -n "$TM_USERNAME" > /dev/null
+  printf '%s\n%s\n' "$PASSWORD" "$PASSWORD" | smbpasswd -L -s "$TM_USERNAME" > /dev/null
+
+  cat >> /etc/samba/smb.conf <<SHARE
+
+[$SHARE_NAME]
+   path = /tm/$TM_USERNAME
+   inherit permissions = no
+   read only = no
+   valid users = $TM_USERNAME
+   vfs objects = fruit streams_xattr
+   fruit:time machine = yes
+SHARE
+  # Empty means no quota; admin-ui allows "500 G" but samba wants no space.
+  LIMIT="$(printf '%s' "${VOLUME_SIZE_LIMIT:-}" | tr -d ' ')"
+  if [ -n "$LIMIT" ]; then
+    echo "   fruit:time machine max size = $LIMIT" >> /etc/samba/smb.conf
+  fi
+  echo "--- share $SHARE_NAME at /tm/$TM_USERNAME uid $TM_UID"
+done
+
+# Without xattrs Time Machine corrupts backups quietly, so say so loudly.
+if touch /tm/.xattr-test 2> /dev/null; then
+  setfattr -n user.fez -v 1 /tm/.xattr-test 2> /dev/null \
+    || echo "WARNING: /tm cannot store xattrs; Time Machine backups may fail" >&2
+  rm -f /tm/.xattr-test
+else
+  echo "WARNING: /tm is not writable" >&2
+fi
+
+# Replaces the s6 reload service: admin-ui pokes the fifo, samba restarts.
+if [ -p /signals/samba ]; then
+  (
+    exec 3<> /signals/samba
+    while read -r _ <&3; do kill 1; done
+  ) &
+fi
+
+exec smbd --foreground --no-process-group --debug-stdout \
+  --debuglevel="${DEBUG_LEVEL:-1}" \
+  --option="log file=/dev/stdout" \
+  --option="max log size=0"

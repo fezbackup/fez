@@ -9,6 +9,7 @@ export DEBIAN_FRONTEND=noninteractive
 MISSING=""
 command -v docker > /dev/null 2>&1 || MISSING="$MISSING docker.io"
 docker compose version > /dev/null 2>&1 || MISSING="$MISSING docker-compose-v2"
+docker buildx version > /dev/null 2>&1 || MISSING="$MISSING docker-buildx"
 command -v openssl > /dev/null 2>&1 || MISSING="$MISSING openssl"
 
 if [ -n "$MISSING" ]; then
@@ -29,6 +30,7 @@ need() { echo "$1" >&2; exit 1; }
 command -v docker > /dev/null 2>&1 || need "docker is not installed; install it and re-run"
 docker compose version > /dev/null 2>&1 || need "the docker compose plugin is missing: apt-get install docker-compose-v2"
 docker info > /dev/null 2>&1 || need "docker is installed but not usable; is the daemon running?"
+docker buildx version > /dev/null 2>&1 || need "docker buildx is missing, and the samba image is built here: apt-get install docker-buildx"
 command -v openssl > /dev/null 2>&1 || need "openssl is missing: apt-get install openssl"
 
 # Create global directories and top-level configs.
@@ -135,19 +137,16 @@ CONFFILE
   SHARE_CREATED=1
 fi
 
-# Samba's own smb.conf sends its log to a file, so override the launcher.
-cat > /etc/fez/smbd-run <<'SMBDRUN'
-@@EMBED:smbd-run@@
-SMBDRUN
-chmod 755 /etc/fez/smbd-run
-
+cat > /etc/fez/timemachine-entrypoint <<'TMENTRY'
+@@EMBED:timemachine-entrypoint@@
+TMENTRY
 cat > /etc/fez/nginx-reload.sh <<'RELOADNGINX'
 @@EMBED:nginx-reload.sh@@
 RELOADNGINX
-cat > /etc/fez/samba-reload <<'RELOADSAMBA'
-@@EMBED:samba-reload@@
-RELOADSAMBA
-chmod 755 /etc/fez/nginx-reload.sh /etc/fez/samba-reload
+chmod 755 /etc/fez/timemachine-entrypoint /etc/fez/nginx-reload.sh
+
+# Empty on purpose: the inline dockerfile copies nothing.
+mkdir -p /etc/fez/build
 
 # Fifos, not files: a write blocks until the watcher reads it, and a write with
 # nothing listening fails at once instead of being lost.
@@ -160,11 +159,6 @@ chown 65534:65534 /etc/fez/signals/nginx
 chmod 622 /etc/fez/signals/nginx
 chown root:root /etc/fez/signals/samba
 chmod 600 /etc/fez/signals/samba
-
-# s6 leaves a service alone if its directory holds a file called "down", so an
-# empty file mounted into each one is enough to keep it from ever starting.
-: > /etc/fez/s6-down
-chmod 644 /etc/fez/s6-down
 
 echo "--- writing docker-compose.yml"
 
@@ -199,7 +193,7 @@ chmod 600 /etc/fez/docker-compose.yml
 
 echo "--- starting containers"
 cd /etc/fez
-docker compose up -d
+docker compose up -d --build
 
 # SIGHUP to not drop existing connections.
 docker compose kill -s HUP tls > /dev/null 2>&1 || true

@@ -34,11 +34,11 @@ b. Misconfiguration in fez's nginx config. The best I can say is that I have per
 
 c. Vulnerability in fez's multiuser enroll-queue container. This container is a single Node.js script, runs as nonroot, NNP, no capabilities, communicates with the admin UI container via a readonly mounted file containing the pending enroll code hashes and the SMB passwords encrypted with the plaintext enroll code. Upon successful enroll, the enroll-queue container nudges the admin UI process via a long-lived bus connection from admin UI on a separate, non-exposed port.
 
-d. Vulnerability in fez's Samba stack. This is entirely possible and probably a rich bug surface. The primary motivation here would be one authenticated user attacking another to gain access to their encrypted shares. A mitigation that is possible would be one Samba container per user; due to complexity and server overhead I declined to pursue this. I have disabled the avahi and dbus interfaces to reduce attack surface here, and only expose port 445.
+d. Vulnerability in fez's Samba stack. This is entirely possible and probably a rich bug surface. The primary motivation here would be one authenticated user attacking another to gain access to their encrypted shares. A mitigation that is possible would be one Samba container per user; due to complexity and server overhead I declined to pursue this. Avahi, dbus and nmbd are not installed in the Samba container at all, and only port 445 is exposed.
 
 e. Separate server-side compromise of Linux host. In the install guide, I recommend turning ssh off, which leaves the server with no externally-bound services besides the one exposed nginx port.
 
-f. Supply chain compromise on the server-side software. Only two binaries are used for fez's server-side components: mbentley/docker-timemachine and nginx:alpine.
+f. Supply chain compromise on the server-side software. Every server-side container comes from an official image: `nginx:alpine`, `node:22-alpine`, and the Samba container, which is built on the server from `alpine` with samba installed from Alpine's own package repository. No third-party images are pulled.
 
 #### T2. Network MITM of fez client->server communication.
 
