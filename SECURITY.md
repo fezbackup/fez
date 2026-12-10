@@ -26,23 +26,25 @@ I have roughly grouped the threats I am concerned about into a tree and attempte
 
 The primary mitigation against a server-side compromise of fez is asking the user to choose a strong encryption password for all backups. By default, the install script generates a 128-bit UUID as a suggested password, and recommends writing it down somewhere.
 
-a. **Vulnerability in fez's traefik container.** Traefik is the one necessarily exposed service in this stack, and was chosen because it supports the separate authentication mechanisms and SNI routing required here while being written in Go: the TLS handshake and ClientHello parsing, which make up the entire pre-authentication attack surface, are memory-safe. Logic bugs remain possible, and traefik is a much larger program than the configuration here needs. Some hardening mitigations exist:
+a. **Vulnerability in fez's traefik container.** Traefik is the one necessarily exposed service in this stack, and was chosen because it supports the mTLS authentication mechanisms and SNI routing required here while being written in Go: the TLS handshake and ClientHello parsing, which make up the entire pre-authentication attack surface, are memory-safe. Logic bugs remain possible, and traefik is a much larger program than the configuration here needs. Some hardening mitigations exist:
 - In single-user mode, an SMB password is still needed to access the Samba server container. In multi-user mode, traefik container compromise will allow you access to the admin UI, so SMB passwords do not help you.
 - The traefik container is run as non-root, readonly, NNP, no capabilities, a few readonly mounts (the certificate files and the config) and one signalling fifo.
 
 b. **Misconfiguration in fez's traefik config.** The best I can say is that I have personally audited the configuration many times. Certificate authentication is required, using the appropriate roots for Samba and (in multi-user mode) the admin UI.
 
-c. **Vulnerability in fez's multiuser enroll-queue container.** This container is a single Node.js script, runs as nonroot, NNP, no capabilities, communicates with the admin UI container via a readonly mounted file containing the pending enroll code hashes and the SMB passwords encrypted with the plaintext enroll code. Upon successful enroll, the enroll-queue container nudges the admin UI process via a long-lived bus connection from admin UI on a separate, non-exposed port.
+c. **Vulnerability in fez's multiuser enroll-queue container.** This container is a single Node.js script, runs as nonroot, NNP, no capabilities, communicates with the admin UI container via a readonly mounted file containing the pending enroll code hashes and the SMB passwords encrypted with the plaintext enroll code. Upon successful enroll, the enroll-queue container nudges the admin UI process via a long-lived bus connection from admin UI on a separate, non-exposed port. The enroll-queue is accessible unauthenticated, gated by a randomly-generated SNI that is generated on install to eliminate driveby traffic and reduce fingerprinting.
 
-d. **Vulnerability in fez's samba container.** This is entirely possible and probably a rich bug surface. The primary motivation here would be one authenticated user attacking another to gain access to their encrypted shares. A mitigation that is possible would be one Samba container per user; due to complexity and server overhead I declined to pursue this. The container keeps just CAP_SETUID, CAP_SETGID and CAP_DAC_OVERRIDE with no-new-privileges set.
+d. **Vulnerability in fez's samba container.** This is entirely possible post-authentication, and probably a rich bug surface. The primary motivation here would be one authenticated user attacking another to gain access to their encrypted shares. A mitigation that is possible would be one Samba container per user; due to complexity and server overhead I declined to pursue this. The container keeps just CAP_SETUID, CAP_SETGID and CAP_DAC_OVERRIDE with no-new-privileges set.
 
 e. **Separate server-side compromise of Linux host.** In the install guide, I recommend turning ssh off, which leaves the server with no externally-bound services besides the one exposed traefik port.
 
-f. **Supply chain compromise on the server-side software.** Every server-side container is built on the server from the official `alpine` image, with traefik, samba and nodejs installed from Alpine's own package repository.
+f. **Supply chain compromise on the server-side software.** Every server-side container is built on the server from the official `alpine` image, with traefik, samba, and nodejs installed from Alpine's official package repository.
+
+g. **Cryptographic vulnerability in mTLS.** Mutual TLS authentication to the samba port and the enroll ports use pinned, self-signed EC P-348 certificates kept in a root-owned file on the host, mounted readonly into traefik. A per-share SMB password is still needed to connect to a samba share.
 
 #### T2. Network MITM of fez client->server communication.
 
-The primary mitigation is the use of TLS 1.3 with pinned certificates, and Time Machine encryption.
+The primary mitigation is the use of TLS 1.3 with pinned certificates (EC P-348), and Time Machine encryption.
 
 a. **Enrolling in a malicious server during a network MITM scenario.** To mitigate this, the TLS server fingerprint is pinned in the script, or can be supplied by the client with `--fingerprint`.
 
