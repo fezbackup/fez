@@ -4,8 +4,9 @@ tcp:
       entryPoints: [fez]
       rule: "HostSNI(`__ENROLL_SNI__.public.fez.internal`)"
       service: enroll
-      # No clientAuth: an enrolling mac has no trusted certificate yet.
-      tls: {}
+      # Own options: an enrolling mac has no trusted certificate yet.
+      tls:
+        options: enroll
     admin:
       entryPoints: [fez]
       rule: "HostSNI(`admin.fez.internal`)"
@@ -24,6 +25,9 @@ tcp:
 
 tls:
   options:
+    enroll:
+      minVersion: VersionTLS12
+      alpnProtocols: [http/1.1]
     admins:
       minVersion: VersionTLS12
       alpnProtocols: [http/1.1]

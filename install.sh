@@ -501,6 +501,16 @@ accessLog: {}
 entryPoints:
   fez:
     address: ":8443"
+    # HTTP-path knobs, unused by our TCP routers; set to silence a v3 warning.
+    http:
+      encodedCharacters:
+        allowEncodedSlash: false
+        allowEncodedBackSlash: false
+        allowEncodedNullCharacter: false
+        allowEncodedSemicolon: false
+        allowEncodedPercent: false
+        allowEncodedQuestionMark: false
+        allowEncodedHash: false
 
 # Copied to tmpfs by the entrypoint, which rewrites it to force a reload.
 providers:
@@ -515,8 +525,7 @@ tcp:
       entryPoints: [fez]
       rule: "HostSNI(`fez.internal`)"
       service: samba
-      tls:
-        options: clients
+      tls: {}
   services:
     samba:
       loadBalancer:
@@ -532,10 +541,8 @@ tls:
         keyFile: /etc/fez/server-key.pem
   options:
     # Default advertises acme-tls/1, which is a traefik tell; we use no ACME.
+    # Unmatched SNI resolves here, so a client cert is needed for any reply.
     default:
-      minVersion: VersionTLS12
-      alpnProtocols: [http/1.1]
-    clients:
       minVersion: VersionTLS12
       alpnProtocols: [http/1.1]
       clientAuth:
@@ -552,8 +559,9 @@ tcp:
       entryPoints: [fez]
       rule: "HostSNI(`__ENROLL_SNI__.public.fez.internal`)"
       service: enroll
-      # No clientAuth: an enrolling mac has no trusted certificate yet.
-      tls: {}
+      # Own options: an enrolling mac has no trusted certificate yet.
+      tls:
+        options: enroll
     admin:
       entryPoints: [fez]
       rule: "HostSNI(`admin.fez.internal`)"
@@ -572,6 +580,9 @@ tcp:
 
 tls:
   options:
+    enroll:
+      minVersion: VersionTLS12
+      alpnProtocols: [http/1.1]
     admins:
       minVersion: VersionTLS12
       alpnProtocols: [http/1.1]
@@ -612,6 +623,18 @@ const listeners = new Set(); // admin-ui connections
 
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
+}
+
+// Access log. No query string and no code in the path: both are credentials.
+function access(req, res) {
+  const sock = req.socket;
+  const start = Date.now();
+  const before = sock ? sock.bytesWritten : 0;
+  const route = String(req.url).split('?')[0].replace(/^(\/enroll\/).+$/, '$1<code>');
+  res.on('finish', () => {
+    log(req.method, route, res.statusCode,
+        (sock ? sock.bytesWritten - before : 0) + 'b', (Date.now() - start) + 'ms');
+  });
 }
 
 function json(res, status, body) {
@@ -709,6 +732,7 @@ function publish(event) {
 // This server listens on the public internet and implements 1 route:
 // POST /enroll/<code>
 const publicServer = http.createServer(async (req, res) => {
+  access(req, res);
   const url = new URL(req.url, 'http://localhost');
   const match = url.pathname.match(/^\/enroll\/([^/]+)$/);
 
@@ -860,6 +884,18 @@ let lastInvite = null;
 
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
+}
+
+// Access log. The query string is omitted: it carries the invite hash.
+function access(req, res) {
+  const sock = req.socket;
+  const start = Date.now();
+  const before = sock ? sock.bytesWritten : 0;
+  const route = String(req.url).split('?')[0];
+  res.on('finish', () => {
+    log(req.method, route, res.statusCode,
+        (sock ? sock.bytesWritten - before : 0) + 'b', (Date.now() - start) + 'ms');
+  });
 }
 
 // ------------------------------------------------------------- the shares ---
@@ -1665,6 +1701,7 @@ const POSTS = {
 };
 
 const server = http.createServer(async (req, res) => {
+  access(req, res);
   const url = new URL(req.url, 'http://localhost');
   const send = (status, type, body) => {
     res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' });
@@ -2152,10 +2189,8 @@ echo "--- starting containers"
 cd /etc/fez
 docker compose up -d --build
 
-# Traefik watches its config directory, so nothing to signal here.
-
 # A container started just now already has the share; one that was already
-# running needs the nudge. The fifo blocks on no reader, so cap the wait.
+# running needs a nudge. The fifo blocks on no reader, so cap the wait.
 if [ "$SHARE_CREATED" = "1" ]; then
   echo "--- reloading Samba for '$SHARE'"
   timeout 5 sh -c 'printf "\n" > /etc/fez/signals/samba' \

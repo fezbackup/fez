@@ -41,6 +41,18 @@ function log(...args) {
   console.log(new Date().toISOString(), ...args);
 }
 
+// Access log. The query string is omitted: it carries the invite hash.
+function access(req, res) {
+  const sock = req.socket;
+  const start = Date.now();
+  const before = sock ? sock.bytesWritten : 0;
+  const route = String(req.url).split('?')[0];
+  res.on('finish', () => {
+    log(req.method, route, res.statusCode,
+        (sock ? sock.bytesWritten - before : 0) + 'b', (Date.now() - start) + 'ms');
+  });
+}
+
 // ------------------------------------------------------------- the shares ---
 
 function readShares() {
@@ -844,6 +856,7 @@ const POSTS = {
 };
 
 const server = http.createServer(async (req, res) => {
+  access(req, res);
   const url = new URL(req.url, 'http://localhost');
   const send = (status, type, body) => {
     res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' });

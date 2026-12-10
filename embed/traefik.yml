@@ -10,6 +10,16 @@ accessLog: {}
 entryPoints:
   fez:
     address: ":8443"
+    # HTTP-path knobs, unused by our TCP routers; set to silence a v3 warning.
+    http:
+      encodedCharacters:
+        allowEncodedSlash: false
+        allowEncodedBackSlash: false
+        allowEncodedNullCharacter: false
+        allowEncodedSemicolon: false
+        allowEncodedPercent: false
+        allowEncodedQuestionMark: false
+        allowEncodedHash: false
 
 # Copied to tmpfs by the entrypoint, which rewrites it to force a reload.
 providers:

@@ -4,8 +4,7 @@ tcp:
       entryPoints: [fez]
       rule: "HostSNI(`fez.internal`)"
       service: samba
-      tls:
-        options: clients
+      tls: {}
   services:
     samba:
       loadBalancer:
@@ -21,10 +20,8 @@ tls:
         keyFile: /etc/fez/server-key.pem
   options:
     # Default advertises acme-tls/1, which is a traefik tell; we use no ACME.
+    # Unmatched SNI resolves here, so a client cert is needed for any reply.
     default:
-      minVersion: VersionTLS12
-      alpnProtocols: [http/1.1]
-    clients:
       minVersion: VersionTLS12
       alpnProtocols: [http/1.1]
       clientAuth:

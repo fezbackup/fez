@@ -199,10 +199,8 @@ echo "--- starting containers"
 cd /etc/fez
 docker compose up -d --build
 
-# Traefik watches its config directory, so nothing to signal here.
-
 # A container started just now already has the share; one that was already
-# running needs the nudge. The fifo blocks on no reader, so cap the wait.
+# running needs a nudge. The fifo blocks on no reader, so cap the wait.
 if [ "$SHARE_CREATED" = "1" ]; then
   echo "--- reloading Samba for '$SHARE'"
   timeout 5 sh -c 'printf "\n" > /etc/fez/signals/samba' \
