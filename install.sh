@@ -6,7 +6,10 @@
 
 set -euo pipefail
 
-FEZ_VERSION="1.0.0"
+FEZ_VERSION="$(cat <<'VERSION'
+0.6.0
+VERSION
+)"
 
 CONF_DIR="/etc/fez"
 LOOPBACK_IP="127.0.0.2"

@@ -115,5 +115,6 @@ trap - EXIT
 # mktemp made it 0600, and this is a file people download and read.
 chmod 755 "$OUTPUT"
 
-printf '%sbuilt%s %s %s(%s placeholders, %s lines)%s\n' \
-  "$GREEN" "$RESET" "$OUTPUT" "$DIM" "$count" "$(wc -l < "$OUTPUT" | tr -d ' ')" "$RESET"
+printf '%sbuilt%s %s %sv%s %s(%s placeholders, %s lines)%s\n' \
+  "$GREEN" "$RESET" "$OUTPUT" "$GREEN" "$(cat "$EMBED_DIR/VERSION")" \
+  "$DIM" "$count" "$(wc -l < "$OUTPUT" | tr -d ' ')" "$RESET"
