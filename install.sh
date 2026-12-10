@@ -162,9 +162,7 @@ parse_args() {
     return 0
   fi
 
-  # Strip spaces, colons and any "SHA256 Fingerprint=" prefix, so the output
-  # of openssl x509 -fingerprint pastes in as-is. Keyed on the flag, not the
-  # value: --fingerprint "" must fail rather than quietly skip the check.
+  # Strip spaces, colons and any "SHA256 Fingerprint=" prefix
   if [ "$FINGERPRINT_GIVEN" = "1" ]; then
     local bad="fingerprint must be 64 hex characters, as printed by openssl x509 -noout -fingerprint -sha256: $EXPECTED_FINGERPRINT"
     EXPECTED_FINGERPRINT="$(printf '%s' "$EXPECTED_FINGERPRINT" \
@@ -175,17 +173,7 @@ parse_args() {
     [ "${#EXPECTED_FINGERPRINT}" = "64" ] || die "$bad"
   fi
 
-  # --local sets up this machine itself and --server-only touches only the
-  # server, so the flag is moot in both cases rather than silently ignored. A
-  # baked-in default is not an error here, only one typed on the command line.
-  if [ "$FINGERPRINT_GIVEN" = "1" ] && [ "$LOCAL" = "1" ]; then
-    die "--fingerprint verifies the server you connect to; --local sets up this machine and connects to nothing"
-  fi
-  if [ "$FINGERPRINT_GIVEN" = "1" ] && [ "$SERVER_ONLY" = "1" ]; then
-    die "--fingerprint verifies the certificate a Mac fetches; --server-only runs the server up and fetches nothing on this Mac"
-  fi
-
-  # Contradictory flags, before anything is asked for.
+  # check for contradictory or nonsensical flag combinations.
   if [ "$ADMIN" = "1" ]; then
     if [ "$LOCAL" = "1" ]; then
       die "--admin adds this Mac's certificate and --local has no Mac; switch the admin page on from the Mac you administer from"
@@ -313,11 +301,12 @@ generate_client_identity() {
 
   # Self-signed: the server trusts this one cert, no CA to manage. CA:TRUE with
   # keyCertSign, because OpenSSL will not take it as its own issuer otherwise
-  # and RFC 5280 requires the two together. pathlen:0 keeps it to leaves.
+  # and RFC 5280 requires the two together.
   #
   # The subject must be unique. OpenSSL indexes its trust store by subject, so
   # a bundle of certs all called CN=localhost only ever authenticates one of
-  # them. A bare uuid names nobody and leaks nothing on the wire.
+  # them.
+  #
   # A config file, not -addext: the LibreSSL on Monterey and earlier has no
   # -addext. x509_extensions works everywhere.
   cat > "$WORK_DIR/client.cnf" <<CLIENTCNF
