@@ -35,3 +35,4 @@ ${TLS_DEPENDS}
     networks:
       - smb
       - control
+      - edge

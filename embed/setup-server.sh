@@ -186,8 +186,12 @@ COMPOSE
 
 cat >> /etc/fez/docker-compose.yml <<'COMPOSE'
 networks:
+  # No egress internal-only networks
   smb:
+    internal: true
   control:
+    internal: true
+  edge:
 COMPOSE
 chmod 600 /etc/fez/docker-compose.yml
 
