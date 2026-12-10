@@ -37,6 +37,10 @@ build_config() {
    fruit:delete_empty_adfiles = yes
 GLOBAL
 
+  # smbpasswd refuses to run without a loadable config, and $CONF is only
+  # written at the end, so seed the global section on a first boot.
+  [ -s "$CONF" ] || cp "$tmp" "$CONF" || return 1
+
   for conf in /etc/fez/users/*.conf; do
     [ -e "$conf" ] || continue
     unset TM_USERNAME TM_GROUPNAME TM_UID TM_GID PASSWORD SHARE_NAME VOLUME_SIZE_LIMIT
@@ -50,7 +54,8 @@ GLOBAL
     fi
 
     grep -q "^$TM_GROUPNAME:" /etc/group || addgroup -g "$TM_GID" "$TM_GROUPNAME" || return 1
-    id -u "$TM_USERNAME" > /dev/null 2>&1 || adduser -u "$TM_UID" \
+    # -H: admin-ui already made and chowned the share dir on the host.
+    id -u "$TM_USERNAME" > /dev/null 2>&1 || adduser -u "$TM_UID" -H \
       -G "$TM_GROUPNAME" -h "/tm/$TM_USERNAME" -s /sbin/nologin -D "$TM_USERNAME" || return 1
 
     # -a fails when the user is already in the passdb, which a reload expects.
