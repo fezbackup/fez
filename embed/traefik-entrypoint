@@ -1,0 +1,33 @@
+#!/bin/sh
+# Copies the dynamic config to tmpfs, then runs traefik in the foreground.
+set -eu
+
+SRC=/etc/fez/traefik-dynamic
+DST=/tmp/dynamic
+
+sync_config() {
+  mkdir -p "$DST" || return 1
+  for f in "$SRC"/*.yml; do
+    [ -e "$f" ] || continue
+    cp "$f" "$DST/$(basename "$f")" || return 1
+  done
+}
+
+sync_config || { echo "ERROR: could not stage the traefik configuration" >&2; exit 1; }
+
+# admin-ui pokes the fifo after changing a CA bundle; rewriting the watched
+# files makes traefik rebuild its TLS options and re-read them.
+if [ -p /signals/tls ]; then
+  (
+    exec 3<> /signals/tls
+    while read -r _ <&3; do
+      if sync_config; then
+        echo "--- traefik config restaged"
+      else
+        echo "WARNING: nudge ignored, config left as it was" >&2
+      fi
+    done
+  ) &
+fi
+
+exec traefik --configFile=/etc/fez/traefik.yml

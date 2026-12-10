@@ -70,7 +70,7 @@ else
   echo "--- keeping existing server certificate"
 fi
 
-# nginx runs as nobody (65534 in alpine).
+# traefik runs as nobody (65534 in alpine).
 chown 65534:65534 /etc/fez/server-key.pem
 chmod 400 /etc/fez/server-key.pem
 
@@ -81,16 +81,23 @@ if [ ! -s /etc/fez/enroll-sni ]; then
 fi
 ENROLL_SNI="$(cat /etc/fez/enroll-sni)"
 
-echo "--- writing nginx configuration"
+echo "--- writing traefik configuration"
+mkdir -p /etc/fez/traefik-dynamic
+cat > /etc/fez/traefik.yml <<'TRAEFIK'
+@@EMBED:traefik.yml@@
+TRAEFIK
+cat > /etc/fez/traefik-dynamic/base.yml <<'TRAEFIKBASE'
+@@EMBED:traefik-dynamic.yml@@
+TRAEFIKBASE
 if [ "${MULTIUSER:-0}" = "1" ]; then
-  cat > /etc/fez/nginx.conf.template <<'NGINX'
-@@EMBED:nginx-multiuser.conf@@
-NGINX
+  # Quoted heredoc so the backticks in the rules survive; sed splices the gate.
+  cat <<'TRAEFIKMU' | sed "s/__ENROLL_SNI__/$ENROLL_SNI/" > /etc/fez/traefik-dynamic/multiuser.yml
+@@EMBED:traefik-dynamic-multiuser.yml@@
+TRAEFIKMU
 else
-  cat > /etc/fez/nginx.conf.template <<'NGINX'
-@@EMBED:nginx.conf@@
-NGINX
+  rm -f /etc/fez/traefik-dynamic/multiuser.yml
 fi
+chmod 644 /etc/fez/traefik.yml /etc/fez/traefik-dynamic/*.yml
 
 if [ "${MULTIUSER:-0}" = "1" ]; then
   echo "--- installing the enrollment and admin services"
@@ -136,10 +143,10 @@ fi
 cat > /etc/fez/timemachine-entrypoint <<'TMENTRY'
 @@EMBED:timemachine-entrypoint@@
 TMENTRY
-cat > /etc/fez/nginx-entrypoint <<'NGINXENTRY'
-@@EMBED:nginx-entrypoint@@
-NGINXENTRY
-chmod 755 /etc/fez/timemachine-entrypoint /etc/fez/nginx-entrypoint
+cat > /etc/fez/traefik-entrypoint <<'TRAEFIKENTRY'
+@@EMBED:traefik-entrypoint@@
+TRAEFIKENTRY
+chmod 755 /etc/fez/timemachine-entrypoint /etc/fez/traefik-entrypoint
 
 # Empty on purpose: the inline dockerfile copies nothing.
 mkdir -p /etc/fez/build
@@ -148,19 +155,16 @@ mkdir -p /etc/fez/build
 # nothing listening fails at once instead of being lost.
 mkdir -p /etc/fez/signals
 chmod 700 /etc/fez/signals
-[ -p /etc/fez/signals/nginx ] || { rm -f /etc/fez/signals/nginx; mkfifo /etc/fez/signals/nginx; }
+[ -p /etc/fez/signals/tls ] || { rm -f /etc/fez/signals/tls; mkfifo /etc/fez/signals/tls; }
 [ -p /etc/fez/signals/samba ] || { rm -f /etc/fez/signals/samba; mkfifo /etc/fez/signals/samba; }
-# nginx reads as nobody and needs rw for the 3<> open; root writes as other.
-chown 65534:65534 /etc/fez/signals/nginx
-chmod 622 /etc/fez/signals/nginx
+# traefik reads as nobody and needs rw for the 3<> open; root writes as other.
+chown 65534:65534 /etc/fez/signals/tls
+chmod 622 /etc/fez/signals/tls
 chown root:root /etc/fez/signals/samba
 chmod 600 /etc/fez/signals/samba
 
 echo "--- writing docker-compose.yml"
 
-# The shared pid namespace is only there so admin-ui can signal nginx and
-# samba. A single user server has no admin-ui, so it does without both the
-# namespace and the container holding it, and runs two containers as before.
 TLS_DEPENDS="      - timemachine"
 
 cat > /etc/fez/docker-compose.yml <<COMPOSE
@@ -191,8 +195,7 @@ echo "--- starting containers"
 cd /etc/fez
 docker compose up -d --build
 
-# SIGHUP to not drop existing connections.
-docker compose kill -s HUP tls > /dev/null 2>&1 || true
+# Traefik watches its config directory, so nothing to signal here.
 
 # A container started just now already has the share; one that was already
 # running needs the nudge. The fifo blocks on no reader, so cap the wait.

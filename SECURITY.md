@@ -26,19 +26,19 @@ I have roughly grouped the threats I am concerned about into a tree and attempte
 
 The primary mitigation against a server-side compromise of fez is asking the user to choose a strong encryption password for all backups. By default, the install script generates a 128-bit UUID as a suggested password, and recommends writing it down somewhere.
 
-a. **Vulnerability in fez's nginx container.** Nginx is the one necessarily exposed service in this stack, and was chosen due to its familiarity and flexibility for supporting the types of separate authentication mechanisms and SNI routing that was required here. While nginx bugs are rare, nginx is written in C and bugs certainly still happen ("nginx2root" was only barely not exploitable due to no HTTP/2). Some hardening mitigations exist here:
-- In single-user mode, an SMB password is still needed to access the Samba server container. In multi-user mode, nginx container compromise will allow you access to the admin UI, so SMB passwords do not help you.
-- The nginx container is run as non-root, readonly, NNP, no capabilities, a few readonly mounts (the certificates files) and one readonly signalling fifo.
+a. **Vulnerability in fez's traefik container.** Traefik is the one necessarily exposed service in this stack, and was chosen because it supports the separate authentication mechanisms and SNI routing required here while being written in Go: the TLS handshake and ClientHello parsing, which make up the entire pre-authentication attack surface, are memory-safe. Logic bugs remain possible, and traefik is a much larger program than the configuration here needs. Some hardening mitigations exist:
+- In single-user mode, an SMB password is still needed to access the Samba server container. In multi-user mode, traefik container compromise will allow you access to the admin UI, so SMB passwords do not help you.
+- The traefik container is run as non-root, readonly, NNP, no capabilities, a few readonly mounts (the certificate files and the config) and one signalling fifo.
 
-b. **Misconfiguration in fez's nginx config.** The best I can say is that I have personally audited the configuration many times. Certificate authentication is required, using the appropriate roots for Samba and (in multi-user mode) the admin UI.
+b. **Misconfiguration in fez's traefik config.** The best I can say is that I have personally audited the configuration many times. Certificate authentication is required, using the appropriate roots for Samba and (in multi-user mode) the admin UI.
 
 c. **Vulnerability in fez's multiuser enroll-queue container.** This container is a single Node.js script, runs as nonroot, NNP, no capabilities, communicates with the admin UI container via a readonly mounted file containing the pending enroll code hashes and the SMB passwords encrypted with the plaintext enroll code. Upon successful enroll, the enroll-queue container nudges the admin UI process via a long-lived bus connection from admin UI on a separate, non-exposed port.
 
 d. **Vulnerability in fez's samba container.** This is entirely possible and probably a rich bug surface. The primary motivation here would be one authenticated user attacking another to gain access to their encrypted shares. A mitigation that is possible would be one Samba container per user; due to complexity and server overhead I declined to pursue this. The container keeps just CAP_SETUID, CAP_SETGID and CAP_DAC_OVERRIDE with no-new-privileges set.
 
-e. **Separate server-side compromise of Linux host.** In the install guide, I recommend turning ssh off, which leaves the server with no externally-bound services besides the one exposed nginx port.
+e. **Separate server-side compromise of Linux host.** In the install guide, I recommend turning ssh off, which leaves the server with no externally-bound services besides the one exposed traefik port.
 
-f. **Supply chain compromise on the server-side software.** Every server-side container is built on the server from the official `alpine` image, with nginx, samba and nodejs installed from Alpine's own package repository.
+f. **Supply chain compromise on the server-side software.** Every server-side container is built on the server from the official `alpine` image, with traefik, samba and nodejs installed from Alpine's own package repository.
 
 #### T2. Network MITM of fez client->server communication.
 

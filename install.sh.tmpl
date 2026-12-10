@@ -489,7 +489,7 @@ client_handshake() {
     -verify 5 -verify_return_error
 }
 
-# nginx needs a second to reload before it'll accept the new cert.
+# The proxy needs a second to reload before it'll accept the new cert.
 wait_until_trusted() {
   step "Waiting to be let in"
 
@@ -980,8 +980,8 @@ main() {
 
 ${GREEN}${BOLD}Server set up at $SSH_HOST:$REMOTE_TLS_PORT.${RESET}
 
-nginx will not start until it trusts at least one client, so this is not
-finished yet. On each Mac:
+The proxy needs at least one trusted client, so this is not finished yet.
+On each Mac:
 
     ./install.sh $SSH_HOST --no-ssh
 

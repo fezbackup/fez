@@ -1,6 +1,6 @@
 'use strict';
 
-// fez admin-ui. Only accessible through nginx with an admin cert.
+// fez admin-ui. Only accessible through the tls proxy with an admin cert.
 // Lists and creates shares, and watches enroll-queue's bus to
 // trust new certs.
 
@@ -24,7 +24,7 @@ const ENROLL_FILE = process.env.ENROLL_FILE || path.join(CONF_DIR, 'enrollments.
 const ENROLL_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const DOCKER_LOGS = process.env.DOCKER_LOG_DIR || '/var/lib/docker/containers';
 const LOG_TAIL = 1024 * 1024;
-// Off in tests, where there is no nginx or Samba to signal.
+// Off in tests, where there is no proxy or Samba to signal.
 const SIGNAL_PROCESSES = process.env.SIGNAL_PROCESSES !== '0';
 const SIGNAL_DIR = process.env.FEZ_SIGNALS || '/signals';
 
@@ -318,7 +318,7 @@ function listening(name) {
 
 // Which container holds each log, by the hostname compose gave it.
 const LOG_SOURCES = {
-  nginx: 'tls',
+  tls: 'tls',
   samba: 'timemachine',
   'enroll-queue': 'enroll-queue',
   'admin-ui': 'admin-ui',
@@ -414,11 +414,11 @@ function applyEnrollment(event) {
   // Spending it here, not in enroll-queue, is what makes a code single use.
   writeEnrollments(readEnrollments().filter((e) => e.hash !== invite.hash));
 
-  reloadNginx();
+  reloadTls();
 }
 
-function reloadNginx() {
-  poke('nginx');
+function reloadTls() {
+  poke('tls');
 }
 
 function listenToBus() {
@@ -651,7 +651,7 @@ async function renderHome(error) {
     : '';
 
   // A dead watcher means reloads silently stop, so say so up front.
-  const asleep = ['nginx', 'samba'].filter((n) => !listening(n));
+  const asleep = ['tls', 'samba'].filter((n) => !listening(n));
   const watchers = asleep.length
     ? `<div class="banner err"><h3>reloads are not getting through</h3>
        <p>Nothing is watching ${escapeHtml(asleep.join(' or '))}, so changes made
@@ -800,7 +800,7 @@ const POSTS = {
     const fp = (form.fingerprint || '').trim();
     if (!/^[A-F0-9]{2}(:[A-F0-9]{2}){31}$/.test(fp)) throw new Error('that is not a fingerprint');
     revokeCertificate(fp);
-    if (SIGNAL_PROCESSES) reloadNginx();
+    if (SIGNAL_PROCESSES) reloadTls();
   },
 
   '/cancel': async (form) => {

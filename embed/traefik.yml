@@ -1,0 +1,18 @@
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+log:
+  level: WARN
+
+accessLog: {}
+
+entryPoints:
+  fez:
+    address: ":8443"
+
+# Copied to tmpfs by the entrypoint, which rewrites it to force a reload.
+providers:
+  file:
+    directory: /tmp/dynamic
+    watch: true

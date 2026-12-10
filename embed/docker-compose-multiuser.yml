@@ -57,7 +57,7 @@
       - /etc/fez/users:/etc/fez/users
       - /etc/fez/client-certs.pem:/etc/fez/client-certs.pem
       - /etc/fez/enrollments.json:/etc/fez/enrollments.json
-      - /etc/fez/signals/nginx:/signals/nginx
+      - /etc/fez/signals/tls:/signals/tls
       - /etc/fez/signals/samba:/signals/samba
       - /tm:/tm # writable, for creating share folders
       # Container logs for the admin page

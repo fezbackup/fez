@@ -1,0 +1,33 @@
+tcp:
+  routers:
+    enroll:
+      entryPoints: [fez]
+      rule: "HostSNI(`__ENROLL_SNI__.public.fez.internal`)"
+      service: enroll
+      # No clientAuth: an enrolling mac has no trusted certificate yet.
+      tls: {}
+    admin:
+      entryPoints: [fez]
+      rule: "HostSNI(`admin.fez.internal`)"
+      service: admin
+      tls:
+        options: admins
+  services:
+    enroll:
+      loadBalancer:
+        servers:
+          - address: "enroll-queue:8000"
+    admin:
+      loadBalancer:
+        servers:
+          - address: "admin-ui:8000"
+
+tls:
+  options:
+    admins:
+      minVersion: VersionTLS12
+      alpnProtocols: [http/1.1]
+      clientAuth:
+        caFiles:
+          - /etc/fez/admin-certs.pem
+        clientAuthType: RequireAndVerifyClientCert

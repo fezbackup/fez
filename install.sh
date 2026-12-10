@@ -483,7 +483,7 @@ else
   echo "--- keeping existing server certificate"
 fi
 
-# nginx runs as nobody (65534 in alpine).
+# traefik runs as nobody (65534 in alpine).
 chown 65534:65534 /etc/fez/server-key.pem
 chmod 400 /etc/fez/server-key.pem
 
@@ -494,190 +494,111 @@ if [ ! -s /etc/fez/enroll-sni ]; then
 fi
 ENROLL_SNI="$(cat /etc/fez/enroll-sni)"
 
-echo "--- writing nginx configuration"
+echo "--- writing traefik configuration"
+mkdir -p /etc/fez/traefik-dynamic
+cat > /etc/fez/traefik.yml <<'TRAEFIK'
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+log:
+  level: WARN
+
+accessLog: {}
+
+entryPoints:
+  fez:
+    address: ":8443"
+
+# Copied to tmpfs by the entrypoint, which rewrites it to force a reload.
+providers:
+  file:
+    directory: /tmp/dynamic
+    watch: true
+TRAEFIK
+cat > /etc/fez/traefik-dynamic/base.yml <<'TRAEFIKBASE'
+tcp:
+  routers:
+    samba:
+      entryPoints: [fez]
+      rule: "HostSNI(`fez.internal`)"
+      service: samba
+      tls:
+        options: clients
+  services:
+    samba:
+      loadBalancer:
+        servers:
+          - address: "timemachine:4445"
+
+tls:
+  # Required: without it traefik serves a self-signed cert no client has pinned.
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /etc/fez/server-cert.pem
+        keyFile: /etc/fez/server-key.pem
+  options:
+    # Default advertises acme-tls/1, which is a traefik tell; we use no ACME.
+    default:
+      minVersion: VersionTLS12
+      alpnProtocols: [http/1.1]
+    clients:
+      minVersion: VersionTLS12
+      alpnProtocols: [http/1.1]
+      clientAuth:
+        caFiles:
+          - /etc/fez/client-certs.pem
+        clientAuthType: RequireAndVerifyClientCert
+TRAEFIKBASE
 if [ "${MULTIUSER:-0}" = "1" ]; then
-  cat > /etc/fez/nginx.conf.template <<'NGINX'
-load_module /usr/lib/nginx/modules/ngx_stream_module.so;
+  # Quoted heredoc so the backticks in the rules survive; sed splices the gate.
+  cat <<'TRAEFIKMU' | sed "s/__ENROLL_SNI__/$ENROLL_SNI/" > /etc/fez/traefik-dynamic/multiuser.yml
+tcp:
+  routers:
+    enroll:
+      entryPoints: [fez]
+      rule: "HostSNI(`__ENROLL_SNI__.public.fez.internal`)"
+      service: enroll
+      # No clientAuth: an enrolling mac has no trusted certificate yet.
+      tls: {}
+    admin:
+      entryPoints: [fez]
+      rule: "HostSNI(`admin.fez.internal`)"
+      service: admin
+      tls:
+        options: admins
+  services:
+    enroll:
+      loadBalancer:
+        servers:
+          - address: "enroll-queue:8000"
+    admin:
+      loadBalancer:
+        servers:
+          - address: "admin-ui:8000"
 
-worker_processes auto;
-error_log stderr warn;
-pid /tmp/nginx.pid;
-
-events {
-    worker_connections 1024;
-}
-
-stream {
-    # Ensure the upstream name/IP reloads if it changes.
-    resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;
-    map $server_port $fez_samba {
-        default timemachine:4445;
-    }
-
-    log_format fez_auth '$proxy_protocol_addr [$time_local] samba port=$server_port '
-                        'fp=$ssl_client_fingerprint sent=$bytes_sent '
-                        'received=$bytes_received duration=$session_time';
-
-    # Only sessions that got past ssl_verify_client.
-    map $ssl_client_verify $fez_authed {
-        SUCCESS 1;
-        default 0;
-    }
-
-    # Route via SNI
-    map $ssl_preread_server_name $fez_backend {
-        default             "";
-        fez.internal        127.0.0.1:8445;
-        ${FEZ_ENROLL_SNI}.public.fez.internal 127.0.0.1:8446;
-        admin.fez.internal  127.0.0.1:8447;
-    }
-    server {
-        listen 8443;
-        ssl_preread on;
-        # Public traffic stays out of the logs.
-        error_log stderr crit;
-        # Otherwise every log line below says 127.0.0.1.
-        proxy_protocol on;
-        proxy_pass $fez_backend;
-        proxy_connect_timeout 10s;
-        proxy_timeout 7d;
-        access_log off;
-    }
-
-    # fez.internal: the normal samba server.
-    server {
-        listen 127.0.0.1:8445 ssl proxy_protocol;
-        access_log /dev/stdout fez_auth if=$fez_authed;
-
-        ssl_certificate     /etc/fez/server-cert.pem;
-        ssl_certificate_key /etc/fez/server-key.pem;
-        ssl_protocols       TLSv1.2 TLSv1.3;
-        ssl_trusted_certificate /etc/fez/client-certs.pem;
-        ssl_verify_client      on;
-        ssl_verify_depth       1;
-
-        proxy_pass         $fez_samba;
-        proxy_connect_timeout 10s;
-        proxy_timeout      7d;
-    }
-}
-
-http {
-    # /var/cache/nginx is root owned and the filesystem is read only; we run
-    # as nobody. nginx creates every temp dir at startup whether the module is
-    # used or not, so all five have to point somewhere writable.
-    client_body_temp_path /tmp/client_temp;
-    proxy_temp_path       /tmp/proxy_temp;
-    fastcgi_temp_path     /tmp/fastcgi_temp;
-    uwsgi_temp_path       /tmp/uwsgi_temp;
-    scgi_temp_path        /tmp/scgi_temp;
-    map $request_method $fez_changes {
-        GET 0;
-        default 1;
-    }
-
-    log_format fez_http '$remote_addr [$time_local] $ssl_server_name '
-                        '"$request" $status verify=$ssl_client_verify '
-                        'fp=$ssl_client_fingerprint sent=$body_bytes_sent';
-
-    set_real_ip_from 127.0.0.1;
-    real_ip_header   proxy_protocol;
-
-    proxy_set_header Host $host;
-    proxy_http_version 1.1;
-
-    # public.fez.internal: enrollment.
-    server {
-        listen 127.0.0.1:8446 ssl proxy_protocol;
-        access_log /dev/stdout fez_http if=$fez_changes;
-
-        ssl_certificate     /etc/fez/server-cert.pem;
-        ssl_certificate_key /etc/fez/server-key.pem;
-        ssl_protocols       TLSv1.2 TLSv1.3;
-
-        # A certificate is a couple of KB; nothing here needs more.
-        client_max_body_size 64k;
-
-        location / {
-            proxy_pass http://enroll-queue:8000;
-            proxy_connect_timeout 10s;
-            proxy_read_timeout 60s;
-        }
-    }
-
-    # admin.fez.internal: for managing shares.
-    server {
-        listen 127.0.0.1:8447 ssl proxy_protocol;
-        access_log /dev/stdout fez_http;
-
-        ssl_certificate     /etc/fez/server-cert.pem;
-        ssl_certificate_key /etc/fez/server-key.pem;
-        ssl_protocols       TLSv1.2 TLSv1.3;
-        ssl_trusted_certificate /etc/fez/admin-certs.pem;
-        ssl_verify_client      on;
-        ssl_verify_depth       1;
-
-        location / {
-            proxy_pass http://admin-ui:8000;
-            proxy_connect_timeout 10s;
-            proxy_read_timeout 10m;
-        }
-    }
-}
-NGINX
+tls:
+  options:
+    admins:
+      minVersion: VersionTLS12
+      alpnProtocols: [http/1.1]
+      clientAuth:
+        caFiles:
+          - /etc/fez/admin-certs.pem
+        clientAuthType: RequireAndVerifyClientCert
+TRAEFIKMU
 else
-  cat > /etc/fez/nginx.conf.template <<'NGINX'
-load_module /usr/lib/nginx/modules/ngx_stream_module.so;
-
-worker_processes auto;
-error_log stderr warn;
-pid /tmp/nginx.pid;
-
-events {
-    worker_connections 1024;
-}
-
-stream {
-    # Ensure the upstream name/IP reloads if it changes.
-    resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;
-    map $server_port $fez_samba {
-        default timemachine:4445;
-    }
-
-    log_format fez_auth '$remote_addr [$time_local] samba fp=$ssl_client_fingerprint '
-                        'sent=$bytes_sent received=$bytes_received '
-                        'duration=$session_time';
-
-    # Only sessions that got past ssl_verify_client.
-    map $ssl_client_verify $fez_authed {
-        SUCCESS 1;
-        default 0;
-    }
-
-    # The samba server.
-    server {
-        listen 8443 ssl;
-        access_log /dev/stdout fez_auth if=$fez_authed;
-        ssl_certificate     /etc/fez/server-cert.pem;
-        ssl_certificate_key /etc/fez/server-key.pem;
-        ssl_protocols       TLSv1.2 TLSv1.3;
-        ssl_trusted_certificate /etc/fez/client-certs.pem;
-        ssl_verify_client      on;
-        ssl_verify_depth       1;
-        proxy_pass         $fez_samba;
-        proxy_connect_timeout 10s;
-        proxy_timeout      7d;
-    }
-}
-NGINX
+  rm -f /etc/fez/traefik-dynamic/multiuser.yml
 fi
+chmod 644 /etc/fez/traefik.yml /etc/fez/traefik-dynamic/*.yml
 
 if [ "${MULTIUSER:-0}" = "1" ]; then
   echo "--- installing the enrollment and admin services"
   cat > /etc/fez/enroll-queue.js <<'ENROLLQUEUEJS'
 'use strict';
 // fez enroll-queue. Lets a new Mac hand over its cert without ssh access.
-// Port 8000 is internet facing via nginx and trades a code for an enrollment;
+// Port 8000 is internet facing via the tls proxy and trades a code for an enrollment;
 // 8001 streams events to admin-ui, which owns the pending invitations.
 
 const http = require('node:http');
@@ -908,7 +829,7 @@ ENROLLQUEUEJS
   cat > /etc/fez/admin-ui.js <<'ADMINUIJS'
 'use strict';
 
-// fez admin-ui. Only accessible through nginx with an admin cert.
+// fez admin-ui. Only accessible through the tls proxy with an admin cert.
 // Lists and creates shares, and watches enroll-queue's bus to
 // trust new certs.
 
@@ -932,7 +853,7 @@ const ENROLL_FILE = process.env.ENROLL_FILE || path.join(CONF_DIR, 'enrollments.
 const ENROLL_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const DOCKER_LOGS = process.env.DOCKER_LOG_DIR || '/var/lib/docker/containers';
 const LOG_TAIL = 1024 * 1024;
-// Off in tests, where there is no nginx or Samba to signal.
+// Off in tests, where there is no proxy or Samba to signal.
 const SIGNAL_PROCESSES = process.env.SIGNAL_PROCESSES !== '0';
 const SIGNAL_DIR = process.env.FEZ_SIGNALS || '/signals';
 
@@ -1226,7 +1147,7 @@ function listening(name) {
 
 // Which container holds each log, by the hostname compose gave it.
 const LOG_SOURCES = {
-  nginx: 'tls',
+  tls: 'tls',
   samba: 'timemachine',
   'enroll-queue': 'enroll-queue',
   'admin-ui': 'admin-ui',
@@ -1322,11 +1243,11 @@ function applyEnrollment(event) {
   // Spending it here, not in enroll-queue, is what makes a code single use.
   writeEnrollments(readEnrollments().filter((e) => e.hash !== invite.hash));
 
-  reloadNginx();
+  reloadTls();
 }
 
-function reloadNginx() {
-  poke('nginx');
+function reloadTls() {
+  poke('tls');
 }
 
 function listenToBus() {
@@ -1559,7 +1480,7 @@ async function renderHome(error) {
     : '';
 
   // A dead watcher means reloads silently stop, so say so up front.
-  const asleep = ['nginx', 'samba'].filter((n) => !listening(n));
+  const asleep = ['tls', 'samba'].filter((n) => !listening(n));
   const watchers = asleep.length
     ? `<div class="banner err"><h3>reloads are not getting through</h3>
        <p>Nothing is watching ${escapeHtml(asleep.join(' or '))}, so changes made
@@ -1708,7 +1629,7 @@ const POSTS = {
     const fp = (form.fingerprint || '').trim();
     if (!/^[A-F0-9]{2}(:[A-F0-9]{2}){31}$/.test(fp)) throw new Error('that is not a fingerprint');
     revokeCertificate(fp);
-    if (SIGNAL_PROCESSES) reloadNginx();
+    if (SIGNAL_PROCESSES) reloadTls();
   },
 
   '/cancel': async (form) => {
@@ -2005,55 +1926,42 @@ exec smbd --foreground --no-process-group --debug-stdout \
   --option="log file=/dev/stdout" \
   --option="max log size=0"
 TMENTRY
-cat > /etc/fez/nginx-entrypoint <<'NGINXENTRY'
+cat > /etc/fez/traefik-entrypoint <<'TRAEFIKENTRY'
 #!/bin/sh
-
-# Renders nginx.conf from the template, then runs nginx in the foreground.
+# Copies the dynamic config to tmpfs, then runs traefik in the foreground.
 set -eu
 
-TEMPLATE=/etc/fez/nginx.conf.template
-CONF=/tmp/nginx.conf
+SRC=/etc/fez/traefik-dynamic
+DST=/tmp/dynamic
 
-render() {
-  # Pull local DNS servers from resolv.conf, if present.
-  resolvers="$(awk '/^nameserver/ { printf "%s ", $2 }' /etc/resolv.conf)"
-  resolvers="${resolvers% }"
-  # Docker's embedded DNS, if resolv.conf said nothing useful.
-  [ -n "$resolvers" ] || resolvers="127.0.0.11"
-  sed -e "s|\${NGINX_LOCAL_RESOLVERS}|$resolvers|g" \
-      -e "s|\${FEZ_ENROLL_SNI}|${FEZ_ENROLL_SNI:-}|g" \
-      "$TEMPLATE" > "$CONF.new" || return 1
-  nginx -t -c "$CONF.new" > /dev/null 2>&1 || return 1
-  mv "$CONF.new" "$CONF" || return 1
+sync_config() {
+  mkdir -p "$DST" || return 1
+  for f in "$SRC"/*.yml; do
+    [ -e "$f" ] || continue
+    cp "$f" "$DST/$(basename "$f")" || return 1
+  done
 }
 
-if ! render; then
-  echo "ERROR: nginx rejected the generated configuration:" >&2
-  nginx -t -c "$CONF.new" || true
-  exit 1
-fi
+sync_config || { echo "ERROR: could not stage the traefik configuration" >&2; exit 1; }
 
-# admin-ui pokes the fifo after it changes any trusted client certificates.
-if [ -p /signals/nginx ]; then
+# admin-ui pokes the fifo after changing a CA bundle; rewriting the watched
+# files makes traefik rebuild its TLS options and re-read them.
+if [ -p /signals/tls ]; then
   (
-    exec 3<> /signals/nginx
+    exec 3<> /signals/tls
     while read -r _ <&3; do
-      if render; then
-        if kill -HUP 1; then
-          echo "--- nginx reloaded"
-        else
-          echo "WARNING: could not signal nginx to reload" >&2
-        fi
+      if sync_config; then
+        echo "--- traefik config restaged"
       else
-        echo "WARNING: nudge ignored, nginx.conf left as it was" >&2
+        echo "WARNING: nudge ignored, config left as it was" >&2
       fi
     done
   ) &
 fi
 
-exec nginx -c "$CONF" -g 'daemon off;'
-NGINXENTRY
-chmod 755 /etc/fez/timemachine-entrypoint /etc/fez/nginx-entrypoint
+exec traefik --configFile=/etc/fez/traefik.yml
+TRAEFIKENTRY
+chmod 755 /etc/fez/timemachine-entrypoint /etc/fez/traefik-entrypoint
 
 # Empty on purpose: the inline dockerfile copies nothing.
 mkdir -p /etc/fez/build
@@ -2062,19 +1970,16 @@ mkdir -p /etc/fez/build
 # nothing listening fails at once instead of being lost.
 mkdir -p /etc/fez/signals
 chmod 700 /etc/fez/signals
-[ -p /etc/fez/signals/nginx ] || { rm -f /etc/fez/signals/nginx; mkfifo /etc/fez/signals/nginx; }
+[ -p /etc/fez/signals/tls ] || { rm -f /etc/fez/signals/tls; mkfifo /etc/fez/signals/tls; }
 [ -p /etc/fez/signals/samba ] || { rm -f /etc/fez/signals/samba; mkfifo /etc/fez/signals/samba; }
-# nginx reads as nobody and needs rw for the 3<> open; root writes as other.
-chown 65534:65534 /etc/fez/signals/nginx
-chmod 622 /etc/fez/signals/nginx
+# traefik reads as nobody and needs rw for the 3<> open; root writes as other.
+chown 65534:65534 /etc/fez/signals/tls
+chmod 622 /etc/fez/signals/tls
 chown root:root /etc/fez/signals/samba
 chmod 600 /etc/fez/signals/samba
 
 echo "--- writing docker-compose.yml"
 
-# The shared pid namespace is only there so admin-ui can signal nginx and
-# samba. A single user server has no admin-ui, so it does without both the
-# namespace and the container holding it, and runs two containers as before.
 TLS_DEPENDS="      - timemachine"
 
 cat > /etc/fez/docker-compose.yml <<COMPOSE
@@ -2181,7 +2086,7 @@ if [ "${MULTIUSER:-0}" = "1" ]; then
       - /etc/fez/users:/etc/fez/users
       - /etc/fez/client-certs.pem:/etc/fez/client-certs.pem
       - /etc/fez/enrollments.json:/etc/fez/enrollments.json
-      - /etc/fez/signals/nginx:/signals/nginx
+      - /etc/fez/signals/tls:/signals/tls
       - /etc/fez/signals/samba:/signals/samba
       - /tm:/tm # writable, for creating share folders
       # Container logs for the admin page
@@ -2201,12 +2106,11 @@ cat >> /etc/fez/docker-compose.yml <<COMPOSE
       context: ./build
       dockerfile_inline: |
         FROM alpine:3.24
-        RUN apk add --no-cache nginx nginx-mod-stream
+        RUN apk add --no-cache traefik
     container_name: fez-tls
     hostname: tls
     restart: always
     logging: *fez-logging
-    # nginx resolves what it proxies to at config load, so it starts last.
     depends_on:
 ${TLS_DEPENDS}
     user: "nobody"
@@ -2215,18 +2119,17 @@ ${TLS_DEPENDS}
       - ALL
     security_opt:
       - no-new-privileges:true
-    environment:
-      - FEZ_ENROLL_SNI=${ENROLL_SNI}
     entrypoint: ["/bin/sh", "/entrypoint.sh"]
     tmpfs:
       - /tmp
     ports:
       - "${TLS_PORT}:8443"
     volumes:
-      - /etc/fez/nginx.conf.template:/etc/fez/nginx.conf.template:ro
-      - /etc/fez/nginx-entrypoint:/entrypoint.sh:ro
-      # Reloads nginx when admin-ui pokes the fifo.
-      - /etc/fez/signals/nginx:/signals/nginx
+      - /etc/fez/traefik.yml:/etc/fez/traefik.yml:ro
+      - /etc/fez/traefik-dynamic:/etc/fez/traefik-dynamic:ro
+      - /etc/fez/traefik-entrypoint:/entrypoint.sh:ro
+      # Restages the config when admin-ui pokes the fifo.
+      - /etc/fez/signals/tls:/signals/tls
       - /etc/fez/server-cert.pem:/etc/fez/server-cert.pem:ro
       - /etc/fez/server-key.pem:/etc/fez/server-key.pem:ro
       - /etc/fez/client-certs.pem:/etc/fez/client-certs.pem:ro
@@ -2247,8 +2150,7 @@ echo "--- starting containers"
 cd /etc/fez
 docker compose up -d --build
 
-# SIGHUP to not drop existing connections.
-docker compose kill -s HUP tls > /dev/null 2>&1 || true
+# Traefik watches its config directory, so nothing to signal here.
 
 # A container started just now already has the share; one that was already
 # running needs the nudge. The fifo blocks on no reader, so cap the wait.
@@ -2336,7 +2238,7 @@ client_handshake() {
     -verify 5 -verify_return_error
 }
 
-# nginx needs a second to reload before it'll accept the new cert.
+# The proxy needs a second to reload before it'll accept the new cert.
 wait_until_trusted() {
   step "Waiting to be let in"
 
@@ -2943,8 +2845,8 @@ main() {
 
 ${GREEN}${BOLD}Server set up at $SSH_HOST:$REMOTE_TLS_PORT.${RESET}
 
-nginx will not start until it trusts at least one client, so this is not
-finished yet. On each Mac:
+The proxy needs at least one trusted client, so this is not finished yet.
+On each Mac:
 
     ./install.sh $SSH_HOST --no-ssh
 

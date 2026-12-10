@@ -4,12 +4,11 @@
       context: ./build
       dockerfile_inline: |
         FROM alpine:3.24
-        RUN apk add --no-cache nginx nginx-mod-stream
+        RUN apk add --no-cache traefik
     container_name: fez-tls
     hostname: tls
     restart: always
     logging: *fez-logging
-    # nginx resolves what it proxies to at config load, so it starts last.
     depends_on:
 ${TLS_DEPENDS}
     user: "nobody"
@@ -18,18 +17,17 @@ ${TLS_DEPENDS}
       - ALL
     security_opt:
       - no-new-privileges:true
-    environment:
-      - FEZ_ENROLL_SNI=${ENROLL_SNI}
     entrypoint: ["/bin/sh", "/entrypoint.sh"]
     tmpfs:
       - /tmp
     ports:
       - "${TLS_PORT}:8443"
     volumes:
-      - /etc/fez/nginx.conf.template:/etc/fez/nginx.conf.template:ro
-      - /etc/fez/nginx-entrypoint:/entrypoint.sh:ro
-      # Reloads nginx when admin-ui pokes the fifo.
-      - /etc/fez/signals/nginx:/signals/nginx
+      - /etc/fez/traefik.yml:/etc/fez/traefik.yml:ro
+      - /etc/fez/traefik-dynamic:/etc/fez/traefik-dynamic:ro
+      - /etc/fez/traefik-entrypoint:/entrypoint.sh:ro
+      # Restages the config when admin-ui pokes the fifo.
+      - /etc/fez/signals/tls:/signals/tls
       - /etc/fez/server-cert.pem:/etc/fez/server-cert.pem:ro
       - /etc/fez/server-key.pem:/etc/fez/server-key.pem:ro
       - /etc/fez/client-certs.pem:/etc/fez/client-certs.pem:ro

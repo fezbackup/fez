@@ -4,7 +4,7 @@
 #
 # The installer ships as one file, because asking someone to download a tarball
 # and trust a build step defeats the point of shipping something readable. But
-# editing shell-quoted nginx config and JavaScript is miserable, so those live
+# editing shell-quoted proxy config and JavaScript is miserable, so those live
 # in embed/ as real files and this splices them in wherever the template has a
 # line reading @@EMBED:name@@.
 #

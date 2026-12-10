@@ -1,0 +1,33 @@
+tcp:
+  routers:
+    samba:
+      entryPoints: [fez]
+      rule: "HostSNI(`fez.internal`)"
+      service: samba
+      tls:
+        options: clients
+  services:
+    samba:
+      loadBalancer:
+        servers:
+          - address: "timemachine:4445"
+
+tls:
+  # Required: without it traefik serves a self-signed cert no client has pinned.
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /etc/fez/server-cert.pem
+        keyFile: /etc/fez/server-key.pem
+  options:
+    # Default advertises acme-tls/1, which is a traefik tell; we use no ACME.
+    default:
+      minVersion: VersionTLS12
+      alpnProtocols: [http/1.1]
+    clients:
+      minVersion: VersionTLS12
+      alpnProtocols: [http/1.1]
+      clientAuth:
+        caFiles:
+          - /etc/fez/client-certs.pem
+        clientAuthType: RequireAndVerifyClientCert

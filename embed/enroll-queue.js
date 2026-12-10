@@ -1,6 +1,6 @@
 'use strict';
 // fez enroll-queue. Lets a new Mac hand over its cert without ssh access.
-// Port 8000 is internet facing via nginx and trades a code for an enrollment;
+// Port 8000 is internet facing via the tls proxy and trades a code for an enrollment;
 // 8001 streams events to admin-ui, which owns the pending invitations.
 
 const http = require('node:http');

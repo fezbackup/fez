@@ -97,7 +97,7 @@ Time Machine
      |
      |     (mutual TLS over the internet)
      v
-your-server:443          nginx, requires your client certificate
+your-server:443          traefik, requires your client certificate
      |
      v
 timemachine:4445         Samba, Docker internal network only
@@ -109,7 +109,7 @@ timemachine:4445         Samba, Docker internal network only
 With `--multiuser` there are two more containers on that same port, routed via SNI:
 
 ```
-your-server:443                nginx (alpine + nginx)
+your-server:443                traefik (alpine + traefik)
      |
      +-- fez.internal              your client certificate  -> Samba (alpine + samba)
      +-- <PIN>.public.fez.internal no certificate     -> enrollment API (alpine + nodejs)
