@@ -1876,6 +1876,9 @@ build_config() {
    fruit:delete_empty_adfiles = yes
 GLOBAL
 
+  # Level 1 is startup and errors only; auth_audit:3 logs each login attempt.
+  echo "   log level = ${LOG_LEVEL:-1 auth_audit:3}" >> "$tmp" || return 1
+
   # smbpasswd refuses to run without a loadable config, and $CONF is only
   # written at the end, so seed the global section on a first boot.
   [ -s "$CONF" ] || cp "$tmp" "$CONF" || return 1
@@ -1955,10 +1958,7 @@ if [ -p /signals/samba ]; then
   ) &
 fi
 
-exec smbd --foreground --no-process-group --debug-stdout \
-  --debuglevel="${DEBUG_LEVEL:-1}" \
-  --option="log file=/dev/stdout" \
-  --option="max log size=0"
+exec smbd --foreground --no-process-group --debug-stdout
 TMENTRY
 cat > /etc/fez/traefik-entrypoint <<'TRAEFIKENTRY'
 #!/bin/sh
