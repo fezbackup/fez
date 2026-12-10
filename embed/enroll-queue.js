@@ -6,6 +6,7 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const { log, access, proxyProtocol } = require('./common.js');
 
 const PUBLIC_PORT = Number(process.env.PUBLIC_PORT || 8000);
 const PRIVILEGED_PORT = Number(process.env.PRIVILEGED_PORT || 8001);
@@ -20,21 +21,6 @@ const ENROLL_FILE = process.env.ENROLL_FILE || '/etc/fez/enrollments.json';
 let cache = { mtime: -1, byHash: new Map() }; // stat-time cache of ENROLL_FILE
 const listeners = new Set(); // admin-ui connections
 
-function log(...args) {
-  console.log(new Date().toISOString(), ...args);
-}
-
-// Access log. No query string and no code in the path: both are credentials.
-function access(req, res) {
-  const sock = req.socket;
-  const start = Date.now();
-  const before = sock ? sock.bytesWritten : 0;
-  const route = String(req.url).split('?')[0].replace(/^(\/enroll\/).+$/, '$1<code>');
-  res.on('finish', () => {
-    log(req.method, route, res.statusCode,
-        (sock ? sock.bytesWritten - before : 0) + 'b', (Date.now() - start) + 'ms');
-  });
-}
 
 function json(res, status, body) {
   const payload = Buffer.from(JSON.stringify(body));
@@ -131,7 +117,7 @@ function publish(event) {
 // This server listens on the public internet and implements 1 route:
 // POST /enroll/<code>
 const publicServer = http.createServer(async (req, res) => {
-  access(req, res);
+  access(req, res, (uri) => uri.replace(/^(\/enroll\/).+$/, '$1<code>'));
   const url = new URL(req.url, 'http://localhost');
   const match = url.pathname.match(/^\/enroll\/([^/]+)$/);
 
@@ -227,15 +213,17 @@ for (const server of [publicServer, privilegedServer]) {
 // The bus is long lived, so it opts out of the request timeout.
 privilegedServer.requestTimeout = 0;
 
-publicServer.listen(PUBLIC_PORT, BIND, () =>
-  log('public port', PUBLIC_PORT, '(enroll only)'));
+// Only the public port is proxied; admin-ui dials the privileged port direct.
+const publicFront = proxyProtocol(publicServer);
+publicFront.listen(PUBLIC_PORT, BIND, () =>
+  log('public port', PUBLIC_PORT, '(enroll only, proxy protocol)'));
 privilegedServer.listen(PRIVILEGED_PORT, BIND, () =>
   log('privileged port', PRIVILEGED_PORT));
 
 for (const signal of ['SIGTERM', 'SIGINT']) {
   process.on(signal, () => {
     log('shutting down');
-    publicServer.close();
+    publicFront.close();
     privilegedServer.close();
     process.exit(0);
   });

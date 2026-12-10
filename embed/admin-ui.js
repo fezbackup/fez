@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
+const { log, access, proxyProtocol } = require('./common.js');
 
 const PORT = Number(process.env.PORT || 8000);
 const BIND = process.env.BIND || '0.0.0.0';
@@ -37,21 +38,6 @@ const QUOTA_PATTERN = /^[0-9]{1,6} ?[GTM]$/i;
 /** Shown once after a share is created, so the admin can copy the details. */
 let lastInvite = null;
 
-function log(...args) {
-  console.log(new Date().toISOString(), ...args);
-}
-
-// Access log. The query string is omitted: it carries the invite hash.
-function access(req, res) {
-  const sock = req.socket;
-  const start = Date.now();
-  const before = sock ? sock.bytesWritten : 0;
-  const route = String(req.url).split('?')[0];
-  res.on('finish', () => {
-    log(req.method, route, res.statusCode,
-        (sock ? sock.bytesWritten - before : 0) + 'b', (Date.now() - start) + 'ms');
-  });
-}
 
 // ------------------------------------------------------------- the shares ---
 
@@ -951,9 +937,11 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.headersTimeout = 15_000;
-server.listen(PORT, BIND, () => log('admin ui on', BIND + ':' + PORT));
+const front = proxyProtocol(server);
+front.listen(PORT, BIND, () =>
+  log('admin ui on', BIND + ':' + PORT, '(proxy protocol)'));
 listenToBus();
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => { log('shutting down'); server.close(); process.exit(0); });
+  process.on(sig, () => { log('shutting down'); front.close(); process.exit(0); });
 }

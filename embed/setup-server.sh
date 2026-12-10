@@ -101,6 +101,9 @@ chmod 644 /etc/fez/traefik.yml /etc/fez/traefik-dynamic/*.yml
 
 if [ "${MULTIUSER:-0}" = "1" ]; then
   echo "--- installing the enrollment and admin services"
+  cat > /etc/fez/common.js <<'COMMONJS'
+@@EMBED:common.js@@
+COMMONJS
   cat > /etc/fez/enroll-queue.js <<'ENROLLQUEUEJS'
 @@EMBED:enroll-queue.js@@
 ENROLLQUEUEJS
@@ -108,7 +111,7 @@ ENROLLQUEUEJS
 @@EMBED:admin-ui.js@@
 ADMINUIJS
 
-  chmod 644 /etc/fez/enroll-queue.js /etc/fez/admin-ui.js
+  chmod 644 /etc/fez/common.js /etc/fez/enroll-queue.js /etc/fez/admin-ui.js
 fi
 
 echo "--- setting up share '$SHARE'"

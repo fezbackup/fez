@@ -568,13 +568,20 @@ tcp:
       service: admin
       tls:
         options: admins
+  serversTransports:
+    # v1 is one ascii line, which is all common.js parses; samba gets none.
+    proxyv1:
+      proxyProtocol:
+        version: 1
   services:
     enroll:
       loadBalancer:
+        serversTransport: proxyv1
         servers:
           - address: "enroll-queue:8000"
     admin:
       loadBalancer:
+        serversTransport: proxyv1
         servers:
           - address: "admin-ui:8000"
 
@@ -598,6 +605,120 @@ chmod 644 /etc/fez/traefik.yml /etc/fez/traefik-dynamic/*.yml
 
 if [ "${MULTIUSER:-0}" = "1" ]; then
   echo "--- installing the enrollment and admin services"
+  cat > /etc/fez/common.js <<'COMMONJS'
+'use strict';
+// Shared by enroll-queue.js and admin-ui.js: the diagnostic log, the nginx
+// format access log, and the PROXY protocol front that recovers the client.
+
+const net = require('node:net');
+
+function log(...args) {
+  console.log(new Date().toISOString(), ...args);
+}
+
+const CLF_MONTHS = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
+
+// nginx $time_local, e.g. 10/Dec/2026:11:24:23 +0000
+function clfTime(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  const off = -d.getTimezoneOffset();
+  return `${p(d.getDate())}/${CLF_MONTHS[d.getMonth()]}/${d.getFullYear()}:${p(d.getHours())}:`
+    + `${p(d.getMinutes())}:${p(d.getSeconds())} ${off < 0 ? '-' : '+'}`
+    + `${p(Math.floor(Math.abs(off) / 60))}${p(Math.abs(off) % 60)}`;
+}
+
+// nginx escaping, so a hostile user-agent cannot forge a whole log line.
+function clfQuote(v) {
+  return '"' + String(v || '-').replace(/[\\"]/g, '\\$&')
+    .replace(/[\x00-\x1f\x7f]/g, (c) => '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0')) + '"';
+}
+
+// nginx "combined". The query is always dropped and redact() hides anything
+// secret left in the path, because both carry credentials here.
+function access(req, res, redact) {
+  const at = new Date();
+  let bytes = 0; // $body_bytes_sent counts the body only, not the headers
+  const write = res.write.bind(res);
+  const end = res.end.bind(res);
+  const count = (c, e) => {
+    if (c && typeof c !== 'function') bytes += Buffer.byteLength(c, typeof e === 'string' ? e : undefined);
+  };
+  res.write = (c, ...a) => { count(c, a[0]); return write(c, ...a); };
+  res.end = (c, ...a) => { count(c, a[0]); return end(c, ...a); };
+  res.on('finish', () => {
+    const addr = String(req.socket.remoteAddress || '-').replace(/^::ffff:/, '');
+    let uri = String(req.url).split('?')[0];
+    if (redact) uri = redact(uri);
+    console.log(`${addr} - - [${clfTime(at)}] `
+      + clfQuote(`${req.method} ${uri} HTTP/${req.httpVersion}`)
+      + ` ${res.statusCode} ${bytes} ${clfQuote(req.headers.referer)} `
+      + clfQuote(req.headers['user-agent']));
+  });
+}
+
+const PROXY_MAX = 107; // the v1 spec's longest possible line
+const PROXY_TIMEOUT = 10_000;
+const PROXY_V1 = /^PROXY (TCP4|TCP6) (\S+) (\S+) (\d{1,5}) (\d{1,5})$/;
+const PROXY_V2_SIG = Buffer.from('0d0a0d0a000d0a515549540a', 'hex');
+
+// Reads traefik's PROXY v1 header off the front of each connection, then hands
+// the socket to an http.Server with remoteAddress rewritten to the real client.
+// The header is required: without that, anything able to reach the port could
+// skip it and be logged with the proxy's own address instead.
+function proxyProtocol(server) {
+  return net.createServer((sock) => {
+    let buf = Buffer.alloc(0);
+    const peer = String(sock.remoteAddress || '?').replace(/^::ffff:/, '');
+    const reject = (why) => {
+      log('proxy protocol: refused', peer + ':', why);
+      sock.destroy();
+    };
+    sock.on('error', (err) => log('proxy protocol:', peer, 'socket error:', err.message));
+    sock.setTimeout(PROXY_TIMEOUT, () => reject('no header before the timeout'));
+
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+
+      // A v2 header is binary and starts with CRLF, so name it rather than
+      // letting it fail later as a malformed v1 line.
+      const n = Math.min(buf.length, PROXY_V2_SIG.length);
+      if (buf.subarray(0, n).equals(PROXY_V2_SIG.subarray(0, n))) {
+        if (buf.length < PROXY_V2_SIG.length) return;
+        return reject('v2 header, but only v1 is parsed here');
+      }
+
+      const stop = buf.indexOf('\r\n');
+      if (stop < 0) {
+        if (buf.length > PROXY_MAX) reject('header longer than the v1 maximum');
+        return;
+      }
+
+      const line = buf.subarray(0, stop).toString('latin1');
+      const rest = buf.subarray(stop + 2);
+      const found = PROXY_V1.exec(line);
+      // "PROXY UNKNOWN" is legal and carries no address, so keep the socket's.
+      if (!found && !line.startsWith('PROXY UNKNOWN')) return reject('malformed header');
+
+      sock.removeListener('data', onData);
+      sock.setTimeout(0);
+      if (found) {
+        Object.defineProperty(sock, 'remoteAddress', { value: found[2], configurable: true });
+        Object.defineProperty(sock, 'remotePort', { value: Number(found[4]), configurable: true });
+      }
+      // unshift needs a paused stream, and the http parser needs it flowing
+      // again afterwards or the request is never read.
+      sock.pause();
+      if (rest.length) sock.unshift(rest);
+      server.emit('connection', sock);
+      sock.resume();
+    };
+
+    sock.on('data', onData);
+  });
+}
+
+module.exports = { log, access, proxyProtocol };
+COMMONJS
   cat > /etc/fez/enroll-queue.js <<'ENROLLQUEUEJS'
 'use strict';
 // fez enroll-queue. Lets a new Mac hand over its cert without ssh access.
@@ -607,6 +728,7 @@ if [ "${MULTIUSER:-0}" = "1" ]; then
 const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const { log, access, proxyProtocol } = require('./common.js');
 
 const PUBLIC_PORT = Number(process.env.PUBLIC_PORT || 8000);
 const PRIVILEGED_PORT = Number(process.env.PRIVILEGED_PORT || 8001);
@@ -621,21 +743,6 @@ const ENROLL_FILE = process.env.ENROLL_FILE || '/etc/fez/enrollments.json';
 let cache = { mtime: -1, byHash: new Map() }; // stat-time cache of ENROLL_FILE
 const listeners = new Set(); // admin-ui connections
 
-function log(...args) {
-  console.log(new Date().toISOString(), ...args);
-}
-
-// Access log. No query string and no code in the path: both are credentials.
-function access(req, res) {
-  const sock = req.socket;
-  const start = Date.now();
-  const before = sock ? sock.bytesWritten : 0;
-  const route = String(req.url).split('?')[0].replace(/^(\/enroll\/).+$/, '$1<code>');
-  res.on('finish', () => {
-    log(req.method, route, res.statusCode,
-        (sock ? sock.bytesWritten - before : 0) + 'b', (Date.now() - start) + 'ms');
-  });
-}
 
 function json(res, status, body) {
   const payload = Buffer.from(JSON.stringify(body));
@@ -732,7 +839,7 @@ function publish(event) {
 // This server listens on the public internet and implements 1 route:
 // POST /enroll/<code>
 const publicServer = http.createServer(async (req, res) => {
-  access(req, res);
+  access(req, res, (uri) => uri.replace(/^(\/enroll\/).+$/, '$1<code>'));
   const url = new URL(req.url, 'http://localhost');
   const match = url.pathname.match(/^\/enroll\/([^/]+)$/);
 
@@ -828,15 +935,17 @@ for (const server of [publicServer, privilegedServer]) {
 // The bus is long lived, so it opts out of the request timeout.
 privilegedServer.requestTimeout = 0;
 
-publicServer.listen(PUBLIC_PORT, BIND, () =>
-  log('public port', PUBLIC_PORT, '(enroll only)'));
+// Only the public port is proxied; admin-ui dials the privileged port direct.
+const publicFront = proxyProtocol(publicServer);
+publicFront.listen(PUBLIC_PORT, BIND, () =>
+  log('public port', PUBLIC_PORT, '(enroll only, proxy protocol)'));
 privilegedServer.listen(PRIVILEGED_PORT, BIND, () =>
   log('privileged port', PRIVILEGED_PORT));
 
 for (const signal of ['SIGTERM', 'SIGINT']) {
   process.on(signal, () => {
     log('shutting down');
-    publicServer.close();
+    publicFront.close();
     privilegedServer.close();
     process.exit(0);
   });
@@ -854,6 +963,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
+const { log, access, proxyProtocol } = require('./common.js');
 
 const PORT = Number(process.env.PORT || 8000);
 const BIND = process.env.BIND || '0.0.0.0';
@@ -882,21 +992,6 @@ const QUOTA_PATTERN = /^[0-9]{1,6} ?[GTM]$/i;
 /** Shown once after a share is created, so the admin can copy the details. */
 let lastInvite = null;
 
-function log(...args) {
-  console.log(new Date().toISOString(), ...args);
-}
-
-// Access log. The query string is omitted: it carries the invite hash.
-function access(req, res) {
-  const sock = req.socket;
-  const start = Date.now();
-  const before = sock ? sock.bytesWritten : 0;
-  const route = String(req.url).split('?')[0];
-  res.on('finish', () => {
-    log(req.method, route, res.statusCode,
-        (sock ? sock.bytesWritten - before : 0) + 'b', (Date.now() - start) + 'ms');
-  });
-}
 
 // ------------------------------------------------------------- the shares ---
 
@@ -1796,15 +1891,17 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.headersTimeout = 15_000;
-server.listen(PORT, BIND, () => log('admin ui on', BIND + ':' + PORT));
+const front = proxyProtocol(server);
+front.listen(PORT, BIND, () =>
+  log('admin ui on', BIND + ':' + PORT, '(proxy protocol)'));
 listenToBus();
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => { log('shutting down'); server.close(); process.exit(0); });
+  process.on(sig, () => { log('shutting down'); front.close(); process.exit(0); });
 }
 ADMINUIJS
 
-  chmod 644 /etc/fez/enroll-queue.js /etc/fez/admin-ui.js
+  chmod 644 /etc/fez/common.js /etc/fez/enroll-queue.js /etc/fez/admin-ui.js
 fi
 
 echo "--- setting up share '$SHARE'"
@@ -2082,6 +2179,7 @@ if [ "${MULTIUSER:-0}" = "1" ]; then
     security_opt:
       - no-new-privileges:true
     volumes:
+      - /etc/fez/common.js:/app/common.js:ro
       - /etc/fez/enroll-queue.js:/app/enroll-queue.js:ro
       - /etc/fez/enrollments.json:/etc/fez/enrollments.json:ro
     networks:
@@ -2113,6 +2211,7 @@ if [ "${MULTIUSER:-0}" = "1" ]; then
       - SERVER_ADDRESS=${HOST_ADDR}
       - ENROLL_SNI=${ENROLL_SNI}
     volumes:
+      - /etc/fez/common.js:/app/common.js:ro
       - /etc/fez/admin-ui.js:/app/admin-ui.js:ro
       - /etc/fez/install.sh:/app/install.sh:ro
       # Public cert, read to pin the installer we hand out.

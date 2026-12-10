@@ -19,6 +19,7 @@
     security_opt:
       - no-new-privileges:true
     volumes:
+      - /etc/fez/common.js:/app/common.js:ro
       - /etc/fez/enroll-queue.js:/app/enroll-queue.js:ro
       - /etc/fez/enrollments.json:/etc/fez/enrollments.json:ro
     networks:
@@ -50,6 +51,7 @@
       - SERVER_ADDRESS=${HOST_ADDR}
       - ENROLL_SNI=${ENROLL_SNI}
     volumes:
+      - /etc/fez/common.js:/app/common.js:ro
       - /etc/fez/admin-ui.js:/app/admin-ui.js:ro
       - /etc/fez/install.sh:/app/install.sh:ro
       # Public cert, read to pin the installer we hand out.

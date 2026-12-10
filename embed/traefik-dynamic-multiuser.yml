@@ -13,13 +13,20 @@ tcp:
       service: admin
       tls:
         options: admins
+  serversTransports:
+    # v1 is one ascii line, which is all common.js parses; samba gets none.
+    proxyv1:
+      proxyProtocol:
+        version: 1
   services:
     enroll:
       loadBalancer:
+        serversTransport: proxyv1
         servers:
           - address: "enroll-queue:8000"
     admin:
       loadBalancer:
+        serversTransport: proxyv1
         servers:
           - address: "admin-ui:8000"
 
