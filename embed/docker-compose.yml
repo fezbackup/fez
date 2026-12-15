@@ -5,18 +5,16 @@ x-logging: &fez-logging
     max-file: "2"
 
 services:
-  timemachine:
-    image: fez-timemachine:local
-    # Official alpine plus samba, nothing else. ./build holds only the context,
-    # as /etc/fez itself would ship the keys to the daemon.
+  samba:
+    image: fez-samba:local
     build:
       context: ./build
       dockerfile_inline: |
         FROM alpine:3.24
         RUN apk add --no-cache samba-server samba-common-tools attr
         RUN touch /etc/samba/lmhosts && rm -f /etc/samba/smb.conf
-    container_name: fez-timemachine
-    hostname: timemachine
+    container_name: fez-samba
+    hostname: samba
     restart: always
     logging: *fez-logging
     entrypoint: ["/bin/sh", "/entrypoint.sh"]
@@ -36,5 +34,32 @@ services:
       - /etc/fez/signals/samba:/signals/samba
     tmpfs:
       - /run/samba
+    networks:
+      - smb
+
+  # Samba speaks no PROXY protocol, so this recovers the client and logs it.
+  smb-relay:
+    image: fez-node:local
+    build:
+      context: ./build
+      dockerfile_inline: |
+        FROM alpine:3.24
+        RUN apk add --no-cache nodejs
+    container_name: fez-smb-relay
+    hostname: smb-relay
+    restart: always
+    logging: *fez-logging
+    depends_on:
+      - samba
+    command: ["node", "/app/smb-relay.js"]
+    user: "nobody"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - /etc/fez/common.js:/app/common.js:ro
+      - /etc/fez/smb-relay.js:/app/smb-relay.js:ro
     networks:
       - smb

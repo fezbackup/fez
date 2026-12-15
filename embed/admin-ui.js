@@ -317,7 +317,8 @@ function listening(name) {
 // Which container holds each log, by the hostname compose gave it.
 const LOG_SOURCES = {
   tls: 'tls',
-  samba: 'timemachine',
+  samba: 'samba',
+  'smb-relay': 'smb-relay',
   'enroll-queue': 'enroll-queue',
   'admin-ui': 'admin-ui',
 };

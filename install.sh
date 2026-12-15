@@ -536,16 +536,22 @@ tcp:
       rule: "HostSNI(`*`)"
       service: blackhole
       tls: {}
+  serversTransports:
+    # v1 is one ascii line, which is all common.js parses.
+    proxyv1:
+      proxyProtocol:
+        version: 1
   services:
     samba:
       loadBalancer:
+        serversTransport: proxyv1
         servers:
-          - address: "timemachine:4445"
-    # Refused on dial, so the caller is closed on without a byte in reply.
+          - address: "smb-relay:4445"
+    # Accepted and closed at once, so the dial never fails and nothing is logged.
     blackhole:
       loadBalancer:
         servers:
-          - address: "127.0.0.1:1"
+          - address: "smb-relay:4446"
 
 tls:
   # Required: without it traefik serves a self-signed cert no client has pinned.
@@ -587,11 +593,6 @@ tcp:
       service: admin
       tls:
         options: admins
-  serversTransports:
-    # v1 is one ascii line, which is all common.js parses; samba gets none.
-    proxyv1:
-      proxyProtocol:
-        version: 1
   services:
     enroll:
       loadBalancer:
@@ -622,9 +623,8 @@ else
 fi
 chmod 644 /etc/fez/traefik.yml /etc/fez/traefik-dynamic/*.yml
 
-if [ "${MULTIUSER:-0}" = "1" ]; then
-  echo "--- installing the enrollment and admin services"
-  cat > /etc/fez/common.js <<'COMMONJS'
+echo "--- installing the smb relay"
+cat > /etc/fez/common.js <<'COMMONJS'
 'use strict';
 // Shared by enroll-queue.js and admin-ui.js: the diagnostic log, the nginx
 // format access log, and the PROXY protocol front that recovers the client.
@@ -680,64 +680,155 @@ const PROXY_TIMEOUT = 10_000;
 const PROXY_V1 = /^PROXY (TCP4|TCP6) (\S+) (\S+) (\d{1,5}) (\d{1,5})$/;
 const PROXY_V2_SIG = Buffer.from('0d0a0d0a000d0a515549540a', 'hex');
 
-// Reads traefik's PROXY v1 header off the front of each connection, then hands
-// the socket to an http.Server with remoteAddress rewritten to the real client.
+// Reads traefik's PROXY v1 header off the front of a connection and rewrites
+// remoteAddress to the real client, then reports the bytes it consumed.
 // The header is required: without that, anything able to reach the port could
 // skip it and be logged with the proxy's own address instead.
-function proxyProtocol(server) {
-  return net.createServer((sock) => {
-    let buf = Buffer.alloc(0);
-    const peer = String(sock.remoteAddress || '?').replace(/^::ffff:/, '');
-    const reject = (why) => {
-      log('proxy protocol: refused', peer + ':', why);
-      sock.destroy();
-    };
-    sock.on('error', (err) => log('proxy protocol:', peer, 'socket error:', err.message));
-    sock.setTimeout(PROXY_TIMEOUT, () => reject('no header before the timeout'));
+// Hands back a paused socket with any surplus pushed in front of it, so the
+// caller resumes or pipes once it is ready to read.
+function proxyHeader(sock, done) {
+  let buf = Buffer.alloc(0);
+  const peer = String(sock.remoteAddress || '?').replace(/^::ffff:/, '');
+  const reject = (why) => {
+    log('proxy protocol: refused', peer + ':', why);
+    sock.destroy();
+  };
+  sock.on('error', (err) => log('proxy protocol:', peer, 'socket error:', err.message));
+  sock.setTimeout(PROXY_TIMEOUT, () => reject('no header before the timeout'));
 
-    const onData = (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
+  const onData = (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
 
-      // A v2 header is binary and starts with CRLF, so name it rather than
-      // letting it fail later as a malformed v1 line.
-      const n = Math.min(buf.length, PROXY_V2_SIG.length);
-      if (buf.subarray(0, n).equals(PROXY_V2_SIG.subarray(0, n))) {
-        if (buf.length < PROXY_V2_SIG.length) return;
-        return reject('v2 header, but only v1 is parsed here');
-      }
+    // A v2 header is binary and starts with CRLF, so name it rather than
+    // letting it fail later as a malformed v1 line.
+    const n = Math.min(buf.length, PROXY_V2_SIG.length);
+    if (buf.subarray(0, n).equals(PROXY_V2_SIG.subarray(0, n))) {
+      if (buf.length < PROXY_V2_SIG.length) return;
+      return reject('v2 header, but only v1 is parsed here');
+    }
 
-      const stop = buf.indexOf('\r\n');
-      if (stop < 0) {
-        if (buf.length > PROXY_MAX) reject('header longer than the v1 maximum');
-        return;
-      }
+    const stop = buf.indexOf('\r\n');
+    if (stop < 0) {
+      if (buf.length > PROXY_MAX) reject('header longer than the v1 maximum');
+      return;
+    }
 
-      const line = buf.subarray(0, stop).toString('latin1');
-      const rest = buf.subarray(stop + 2);
-      const found = PROXY_V1.exec(line);
-      // "PROXY UNKNOWN" is legal and carries no address, so keep the socket's.
-      if (!found && !line.startsWith('PROXY UNKNOWN')) return reject('malformed header');
+    const line = buf.subarray(0, stop).toString('latin1');
+    const rest = buf.subarray(stop + 2);
+    const found = PROXY_V1.exec(line);
+    // "PROXY UNKNOWN" is legal and carries no address, so keep the socket's.
+    if (!found && !line.startsWith('PROXY UNKNOWN')) return reject('malformed header');
 
-      sock.removeListener('data', onData);
-      sock.setTimeout(0);
-      if (found) {
-        Object.defineProperty(sock, 'remoteAddress', { value: found[2], configurable: true });
-        Object.defineProperty(sock, 'remotePort', { value: Number(found[4]), configurable: true });
-      }
-      // unshift needs a paused stream, and the http parser needs it flowing
-      // again afterwards or the request is never read.
-      sock.pause();
-      if (rest.length) sock.unshift(rest);
-      server.emit('connection', sock);
-      sock.resume();
-    };
+    sock.removeListener('data', onData);
+    sock.setTimeout(0);
+    if (found) {
+      Object.defineProperty(sock, 'remoteAddress', { value: found[2], configurable: true });
+      Object.defineProperty(sock, 'remotePort', { value: Number(found[4]), configurable: true });
+    }
+    // unshift needs a paused stream, so it stays paused until the caller acts.
+    sock.pause();
+    if (rest.length) sock.unshift(rest);
+    done(stop + 2);
+  };
 
-    sock.on('data', onData);
-  });
+  sock.on('data', onData);
 }
 
-module.exports = { log, access, proxyProtocol };
+// Fronts an http.Server, which needs the stream flowing again or it reads
+// nothing at all.
+function proxyProtocol(server) {
+  return net.createServer((sock) => proxyHeader(sock, () => {
+    server.emit('connection', sock);
+    sock.resume();
+  }));
+}
+
+module.exports = { log, clfTime, access, proxyHeader, proxyProtocol };
 COMMONJS
+cat > /etc/fez/smb-relay.js <<'SMBRELAYJS'
+'use strict';
+
+// Sits between traefik and samba to provide per-client connection logs,
+// including bytes written/sent for traffic analysis.
+//
+// A second port accept()'s then close()'s to make traefik's sinkhole log happy.
+
+const net = require('node:net');
+const { log, clfTime, proxyHeader } = require('./common.js');
+
+const BIND = '0.0.0.0';
+const PORT = Number(process.env.RELAY_PORT || 4445);
+const SINK_PORT = Number(process.env.SINK_PORT || 4446);
+const SAMBA_HOST = process.env.SAMBA_HOST || 'samba';
+const SAMBA_PORT = Number(process.env.SAMBA_PORT || 4445);
+
+// nginx stream "basic": $remote_addr [$time_local] $protocol $status
+// $bytes_sent $bytes_received $session_time
+function access(client, startedAt, status, sent, received) {
+  const seconds = ((Date.now() - startedAt) / 1000).toFixed(3);
+  console.log(`${client} [${clfTime(new Date(startedAt))}] TCP ${status}`
+    + ` ${sent} ${received} ${seconds}`);
+}
+
+const relay = net.createServer((sock) => {
+  proxyHeader(sock, (headerBytes) => {
+    const client = String(sock.remoteAddress || '-').replace(/^::ffff:/, '');
+    const startedAt = Date.now();
+    const samba = net.connect(SAMBA_PORT, SAMBA_HOST);
+    let connected = false;
+    let status = 200;
+    let logged = false;
+
+    const finish = () => {
+      if (logged) return;
+      logged = true;
+      // bytesRead counts the header, which samba is never sent.
+      access(client, startedAt, status, sock.bytesWritten,
+        Math.max(0, sock.bytesRead - headerBytes));
+      sock.destroy();
+      samba.destroy();
+    };
+
+    sock.on('close', finish);
+    samba.on('close', finish);
+    sock.on('error', (err) => log('client', client, 'error:', err.message));
+    samba.on('error', (err) => {
+      // 502 only when it never opened, matching what nginx reports upstream.
+      if (!connected) status = 502;
+      log('samba', connected ? 'connection failed' : 'dial refused',
+        'for', client + ':', err.message);
+      finish();
+    });
+
+    samba.on('connect', () => {
+      connected = true;
+      sock.pipe(samba);
+      samba.pipe(sock);
+    });
+  });
+});
+
+// Provide a port that accepts then closes, to avoid errors in traefik's log.
+const sink = net.createServer((sock) => {
+  sock.on('error', () => {});
+  sock.resume();
+  sock.end();
+});
+
+relay.listen(PORT, BIND, () =>
+  log('smb relay on', BIND + ':' + PORT, '->', SAMBA_HOST + ':' + SAMBA_PORT));
+sink.listen(SINK_PORT, BIND, () => log('sinkhole on', BIND + ':' + SINK_PORT));
+
+process.on('SIGTERM', () => {
+  relay.close();
+  sink.close();
+  process.exit(0);
+});
+SMBRELAYJS
+chmod 644 /etc/fez/common.js /etc/fez/smb-relay.js
+
+if [ "${MULTIUSER:-0}" = "1" ]; then
+  echo "--- installing the enrollment and admin services"
   cat > /etc/fez/enroll-queue.js <<'ENROLLQUEUEJS'
 'use strict';
 // fez enroll-queue. Lets a new Mac hand over its cert without ssh access.
@@ -1290,7 +1381,8 @@ function listening(name) {
 // Which container holds each log, by the hostname compose gave it.
 const LOG_SOURCES = {
   tls: 'tls',
-  samba: 'timemachine',
+  samba: 'samba',
+  'smb-relay': 'smb-relay',
   'enroll-queue': 'enroll-queue',
   'admin-ui': 'admin-ui',
 };
@@ -1939,7 +2031,7 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
 }
 ADMINUIJS
 
-  chmod 644 /etc/fez/common.js /etc/fez/enroll-queue.js /etc/fez/admin-ui.js
+  chmod 644 /etc/fez/enroll-queue.js /etc/fez/admin-ui.js
 fi
 
 echo "--- setting up share '$SHARE'"
@@ -2149,7 +2241,8 @@ chmod 600 /etc/fez/signals/samba
 
 echo "--- writing docker-compose.yml"
 
-TLS_DEPENDS="      - timemachine"
+TLS_DEPENDS="      - samba
+      - smb-relay"
 
 cat > /etc/fez/docker-compose.yml <<COMPOSE
 x-logging: &fez-logging
@@ -2159,18 +2252,16 @@ x-logging: &fez-logging
     max-file: "2"
 
 services:
-  timemachine:
-    image: fez-timemachine:local
-    # Official alpine plus samba, nothing else. ./build holds only the context,
-    # as /etc/fez itself would ship the keys to the daemon.
+  samba:
+    image: fez-samba:local
     build:
       context: ./build
       dockerfile_inline: |
         FROM alpine:3.24
         RUN apk add --no-cache samba-server samba-common-tools attr
         RUN touch /etc/samba/lmhosts && rm -f /etc/samba/smb.conf
-    container_name: fez-timemachine
-    hostname: timemachine
+    container_name: fez-samba
+    hostname: samba
     restart: always
     logging: *fez-logging
     entrypoint: ["/bin/sh", "/entrypoint.sh"]
@@ -2192,6 +2283,33 @@ services:
       - /run/samba
     networks:
       - smb
+
+  # Samba speaks no PROXY protocol, so this recovers the client and logs it.
+  smb-relay:
+    image: fez-node:local
+    build:
+      context: ./build
+      dockerfile_inline: |
+        FROM alpine:3.24
+        RUN apk add --no-cache nodejs
+    container_name: fez-smb-relay
+    hostname: smb-relay
+    restart: always
+    logging: *fez-logging
+    depends_on:
+      - samba
+    command: ["node", "/app/smb-relay.js"]
+    user: "nobody"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - /etc/fez/common.js:/app/common.js:ro
+      - /etc/fez/smb-relay.js:/app/smb-relay.js:ro
+    networks:
+      - smb
 COMPOSE
 
 if [ "${MULTIUSER:-0}" = "1" ]; then
@@ -2200,11 +2318,7 @@ if [ "${MULTIUSER:-0}" = "1" ]; then
   # Unauthenticated internet-facing endpoint for enroll codes.
   enroll-queue:
     image: fez-node:local
-    build:
-      context: ./build
-      dockerfile_inline: |
-        FROM alpine:3.24
-        RUN apk add --no-cache nodejs
+    pull_policy: never
     container_name: fez-enroll-queue
     hostname: enroll-queue
     restart: always
@@ -2226,7 +2340,6 @@ if [ "${MULTIUSER:-0}" = "1" ]; then
   # Requires an admin cert to access, very privileged. Writes share config
   # owns directories under /tm for other uids, and signals the other containers.
   admin-ui:
-    # The same image enroll-queue builds; never pulled, so a missing one fails.
     image: fez-node:local
     pull_policy: never
     container_name: fez-admin-ui
@@ -2299,13 +2412,14 @@ ${TLS_DEPENDS}
       - /etc/fez/traefik.yml:/etc/fez/traefik.yml:ro
       - /etc/fez/traefik-dynamic:/etc/fez/traefik-dynamic:ro
       - /etc/fez/traefik-entrypoint:/entrypoint.sh:ro
-      # Restages the config when admin-ui pokes the fifo.
-      - /etc/fez/signals/tls:/signals/tls
       - /etc/fez/server-cert.pem:/etc/fez/server-cert.pem:ro
       - /etc/fez/server-key.pem:/etc/fez/server-key.pem:ro
       - /etc/fez/client-certs.pem:/etc/fez/client-certs.pem:ro
       - /etc/fez/admin-certs.pem:/etc/fez/admin-certs.pem:ro
+      # dumb fifo for signaling to reload config
+      - /etc/fez/signals/tls:/signals/tls
     networks:
+      # belongs to all the networks
       - smb
       - control
       - edge

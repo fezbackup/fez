@@ -2,11 +2,7 @@
   # Unauthenticated internet-facing endpoint for enroll codes.
   enroll-queue:
     image: fez-node:local
-    build:
-      context: ./build
-      dockerfile_inline: |
-        FROM alpine:3.24
-        RUN apk add --no-cache nodejs
+    pull_policy: never
     container_name: fez-enroll-queue
     hostname: enroll-queue
     restart: always
@@ -28,7 +24,6 @@
   # Requires an admin cert to access, very privileged. Writes share config
   # owns directories under /tm for other uids, and signals the other containers.
   admin-ui:
-    # The same image enroll-queue builds; never pulled, so a missing one fails.
     image: fez-node:local
     pull_policy: never
     container_name: fez-admin-ui

@@ -99,11 +99,17 @@ else
 fi
 chmod 644 /etc/fez/traefik.yml /etc/fez/traefik-dynamic/*.yml
 
-if [ "${MULTIUSER:-0}" = "1" ]; then
-  echo "--- installing the enrollment and admin services"
-  cat > /etc/fez/common.js <<'COMMONJS'
+echo "--- installing the smb relay"
+cat > /etc/fez/common.js <<'COMMONJS'
 @@EMBED:common.js@@
 COMMONJS
+cat > /etc/fez/smb-relay.js <<'SMBRELAYJS'
+@@EMBED:smb-relay.js@@
+SMBRELAYJS
+chmod 644 /etc/fez/common.js /etc/fez/smb-relay.js
+
+if [ "${MULTIUSER:-0}" = "1" ]; then
+  echo "--- installing the enrollment and admin services"
   cat > /etc/fez/enroll-queue.js <<'ENROLLQUEUEJS'
 @@EMBED:enroll-queue.js@@
 ENROLLQUEUEJS
@@ -111,7 +117,7 @@ ENROLLQUEUEJS
 @@EMBED:admin-ui.js@@
 ADMINUIJS
 
-  chmod 644 /etc/fez/common.js /etc/fez/enroll-queue.js /etc/fez/admin-ui.js
+  chmod 644 /etc/fez/enroll-queue.js /etc/fez/admin-ui.js
 fi
 
 echo "--- setting up share '$SHARE'"
@@ -168,7 +174,8 @@ chmod 600 /etc/fez/signals/samba
 
 echo "--- writing docker-compose.yml"
 
-TLS_DEPENDS="      - timemachine"
+TLS_DEPENDS="      - samba
+      - smb-relay"
 
 cat > /etc/fez/docker-compose.yml <<COMPOSE
 @@EMBED:docker-compose.yml@@

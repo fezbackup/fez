@@ -18,16 +18,22 @@ tcp:
       rule: "HostSNI(`*`)"
       service: blackhole
       tls: {}
+  serversTransports:
+    # v1 is one ascii line, which is all common.js parses.
+    proxyv1:
+      proxyProtocol:
+        version: 1
   services:
     samba:
       loadBalancer:
+        serversTransport: proxyv1
         servers:
-          - address: "timemachine:4445"
-    # Refused on dial, so the caller is closed on without a byte in reply.
+          - address: "smb-relay:4445"
+    # Accepted and closed at once, so the dial never fails and nothing is logged.
     blackhole:
       loadBalancer:
         servers:
-          - address: "127.0.0.1:1"
+          - address: "smb-relay:4446"
 
 tls:
   # Required: without it traefik serves a self-signed cert no client has pinned.

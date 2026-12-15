@@ -100,7 +100,7 @@ Time Machine
 your-server:443          traefik, requires your client certificate
      |
      v
-timemachine:4445         Samba, Docker internal network only
+samba:4445               Samba, Docker internal network only
      |
      v
     /tm                  your backups on the server's disk

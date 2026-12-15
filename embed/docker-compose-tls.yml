@@ -26,13 +26,14 @@ ${TLS_DEPENDS}
       - /etc/fez/traefik.yml:/etc/fez/traefik.yml:ro
       - /etc/fez/traefik-dynamic:/etc/fez/traefik-dynamic:ro
       - /etc/fez/traefik-entrypoint:/entrypoint.sh:ro
-      # Restages the config when admin-ui pokes the fifo.
-      - /etc/fez/signals/tls:/signals/tls
       - /etc/fez/server-cert.pem:/etc/fez/server-cert.pem:ro
       - /etc/fez/server-key.pem:/etc/fez/server-key.pem:ro
       - /etc/fez/client-certs.pem:/etc/fez/client-certs.pem:ro
       - /etc/fez/admin-certs.pem:/etc/fez/admin-certs.pem:ro
+      # dumb fifo for signaling to reload config
+      - /etc/fez/signals/tls:/signals/tls
     networks:
+      # belongs to all the networks
       - smb
       - control
       - edge
