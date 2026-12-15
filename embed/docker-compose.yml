@@ -37,29 +37,52 @@ services:
     networks:
       - smb
 
-  # Samba speaks no PROXY protocol, so this recovers the client and logs it.
-  smb-relay:
+  # Everything else: terminates mTLS, routes by SNI, serves enroll and admin.
+  fez:
     image: fez-node:local
+    # Official alpine plus node, nothing else.
     build:
       context: ./build
       dockerfile_inline: |
         FROM alpine:3.24
         RUN apk add --no-cache nodejs
-    container_name: fez-smb-relay
-    hostname: smb-relay
+    container_name: fez
+    hostname: fez
     restart: always
     logging: *fez-logging
     depends_on:
       - samba
-    command: ["node", "/app/smb-relay.js"]
-    user: "nobody"
+    command: ["node", "/app/server.js"]
     read_only: true
     cap_drop:
       - ALL
+    cap_add:
+      - CHOWN # make new share dirs the correct uid
+      - DAC_READ_SEARCH # du across the 0700 dirs root does not own
     security_opt:
       - no-new-privileges:true
+    environment:
+      - SERVER_ADDRESS=${HOST_ADDR}
+      - SNI_PREFIX=${SNI_PREFIX}
+    ports:
+      - "${TLS_PORT}:8443"
     volumes:
       - /etc/fez/common.js:/app/common.js:ro
-      - /etc/fez/smb-relay.js:/app/smb-relay.js:ro
+      - /etc/fez/server.js:/app/server.js:ro
+      - /etc/fez/admin.js:/app/admin.js:ro
+      - /etc/fez/enroll.js:/app/enroll.js:ro
+      - /etc/fez/install.sh:/app/install.sh:ro
+      - /etc/fez/sni-prefix:/etc/fez/sni-prefix:ro
+      - /etc/fez/server-cert.pem:/etc/fez/server-cert.pem:ro
+      - /etc/fez/server-key.pem:/etc/fez/server-key.pem:ro
+      - /etc/fez/users:/etc/fez/users
+      - /etc/fez/client-certs.pem:/etc/fez/client-certs.pem
+      - /etc/fez/admin-certs.pem:/etc/fez/admin-certs.pem
+      - /etc/fez/enrollments.json:/etc/fez/enrollments.json
+      - /etc/fez/signals/samba:/signals/samba
+      - /tm:/tm # writable, for creating share folders
+      # Container logs for the admin page
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
     networks:
       - smb
+      - edge

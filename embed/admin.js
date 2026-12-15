@@ -1,25 +1,20 @@
 'use strict';
 
-// fez admin-ui. Only accessible through the tls proxy with an admin cert.
-// Lists and creates shares, and watches enroll-queue's bus to
-// trust new certs.
+// Admin pages, reached only with an admin cert. Lists and creates shares,
+// and trusts certs handed over by enroll.js.
 
-const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
-const { log, access, proxyProtocol } = require('./common.js');
+const { log, access } = require('./common.js');
 
-const PORT = Number(process.env.PORT || 8000);
-const BIND = process.env.BIND || '0.0.0.0';
 const CONF_DIR = process.env.FEZ_DIR || '/etc/fez';
 const USERS_DIR = path.join(CONF_DIR, 'users');
 const CLIENT_CERTS = path.join(CONF_DIR, 'client-certs.pem');
 const DATA_DIR = process.env.TM_DATA_DIR || '/tm';
 const INSTALLER = process.env.FEZ_INSTALLER || '/app/install.sh';
 const SERVER_CERT = process.env.FEZ_SERVER_CERT || path.join(CONF_DIR, 'server-cert.pem');
-const ENROLL_QUEUE = process.env.ENROLL_QUEUE || 'http://enroll-queue:8001';
 const SNI_PREFIX = process.env.SNI_PREFIX || '';
 const ENROLL_FILE = process.env.ENROLL_FILE || path.join(CONF_DIR, 'enrollments.json');
 const ENROLL_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -37,7 +32,6 @@ const QUOTA_PATTERN = /^[0-9]{1,6} ?[GTM]$/i;
 
 /** Shown once after a share is created, so the admin can copy the details. */
 let lastInvite = null;
-
 
 // ------------------------------------------------------------- the shares ---
 
@@ -316,11 +310,8 @@ function listening(name) {
 
 // Which container holds each log, by the hostname compose gave it.
 const LOG_SOURCES = {
-  tls: 'tls',
+  fez: 'fez',
   samba: 'samba',
-  'smb-relay': 'smb-relay',
-  'enroll-queue': 'enroll-queue',
-  'admin-ui': 'admin-ui',
 };
 
 // Ids change on every recreate, so resolve by hostname from docker's own dir.
@@ -349,20 +340,6 @@ function containerIdFor(hostname) {
     }
   }
   return best;
-}
-
-// Terminal control, which a hostile log line could use to drive a viewer's tty.
-const TTY_SEQUENCES = new RegExp(
-  // A newline ends an unterminated string, so one bad line cannot eat the rest.
-  '\\x1b[\\]PX^_][^\\x07\\x1b\\n]{0,1024}(?:\\x07|\\x1b\\\\)?' // OSC, DCS, SOS, PM, APC
-  + '|\\x1b\\[[0-?]*[ -/]*[@-~]' // CSI
-  + '|\\x1b[ -/]*[0-~]', // every other escape: intermediates then a final byte
-  'g');
-// Tab and newline survive; CR goes, since overwriting a line can hide content.
-const TTY_CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
-
-function ttySafe(text) {
-  return text.replace(TTY_SEQUENCES, '').replace(TTY_CONTROLS, '');
 }
 
 // Tail of the live log; a line that will not parse is printed as it is.
@@ -426,47 +403,6 @@ function applyEnrollment(event) {
 
   // Spending it here, not in enroll-queue, is what makes a code single use.
   writeEnrollments(readEnrollments().filter((e) => e.hash !== invite.hash));
-
-  reloadTls();
-}
-
-function reloadTls() {
-  poke('tls');
-}
-
-function listenToBus() {
-  const url = new URL('/bus', ENROLL_QUEUE);
-  const req = http.request(
-    { method: 'GET', hostname: url.hostname, port: url.port, path: '/bus' },
-    (res) => {
-      log('bus connected');
-      let buffer = '';
-      res.on('data', (chunk) => {
-        buffer += chunk;
-        let index;
-        while ((index = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, index).trim();
-          buffer = buffer.slice(index + 1);
-          if (!line) continue;
-          try {
-            const event = JSON.parse(line);
-            if (event.type === 'enroll') applyEnrollment(event);
-          } catch (err) {
-            log('bad bus event:', err.message);
-          }
-        }
-      });
-      res.on('end', () => {
-        log('bus closed, reconnecting');
-        setTimeout(listenToBus, 2000);
-      });
-    },
-  );
-  req.on('error', (err) => {
-    log('bus error:', err.message);
-    setTimeout(listenToBus, 2000);
-  });
-  req.end();
 }
 
 // ------------------------------------------------------------------- ui -----
@@ -664,12 +600,11 @@ async function renderHome(error) {
     : '';
 
   // A dead watcher means reloads silently stop, so say so up front.
-  const asleep = ['tls', 'samba'].filter((n) => !listening(n));
-  const watchers = asleep.length
-    ? `<div class="banner err"><h3>reloads are not getting through</h3>
-       <p>Nothing is watching ${escapeHtml(asleep.join(' or '))}, so changes made
-       here will not reach ${asleep.length > 1 ? 'those containers' : 'that container'}.</p></div>`
-    : '';
+  const watchers = listening('samba')
+    ? ''
+    : `<div class="banner err"><h3>reloads are not getting through</h3>
+       <p>Nothing is watching the samba fifo, so share changes made here will
+       not reach it.</p></div>`;
 
   return page(`${banner}${errorBox}${watchers}
 <h2>shares</h2>
@@ -691,7 +626,7 @@ ${pendingRows}
 
 <h2>view logs</h2>
 <p class="muted">
-${Object.keys(LOG_SOURCES).map((n) => `<a href="/logs/${n}${(n == "tls" ? "?tty=1" : "")}">${n}</a>`).join(' &middot; ')}
+${Object.keys(LOG_SOURCES).map((n) => `<a href="/logs/${n}">${n}</a>`).join(' &middot; ')}
 </p>
 
 <h2>disable admin interface</h2>
@@ -814,7 +749,6 @@ const POSTS = {
     const fp = (form.fingerprint || '').trim();
     if (!/^[A-F0-9]{2}(:[A-F0-9]{2}){31}$/.test(fp)) throw new Error('that is not a fingerprint');
     revokeCertificate(fp);
-    if (SIGNAL_PROCESSES) reloadTls();
   },
 
   '/cancel': async (form) => {
@@ -857,7 +791,7 @@ const POSTS = {
   },
 };
 
-const server = http.createServer(async (req, res) => {
+async function handle(req, res) {
   access(req, res);
   const url = new URL(req.url, 'http://localhost');
   const send = (status, type, body) => {
@@ -922,12 +856,8 @@ const server = http.createServer(async (req, res) => {
       }
       const id = containerIdFor(LOG_SOURCES[name]);
       if (!id) return send(503, 'text/plain', `no running ${name} container found\n`);
-      // ?tty=true strips terminal control for anything piped straight to a shell.
-      const tty = url.searchParams.has('tty')
-        && !/^(0|false|no)$/i.test(url.searchParams.get('tty'));
       try {
-        const body = tailLog(id) || '(the log is empty)\n';
-        return send(200, 'text/plain; charset=utf-8', tty ? ttySafe(body) : body);
+        return send(200, 'text/plain; charset=utf-8', tailLog(id) || '(the log is empty)\n');
       } catch (err) {
         return send(503, 'text/plain', `could not read the ${name} log: ${err.message}\n`);
       }
@@ -954,14 +884,6 @@ const server = http.createServer(async (req, res) => {
     log('request failed:', err.message);
     send(500, 'text/plain', 'internal error\n');
   }
-});
-
-server.headersTimeout = 15_000;
-const front = proxyProtocol(server);
-front.listen(PORT, BIND, () =>
-  log('admin ui on', BIND + ':' + PORT, '(proxy protocol)'));
-listenToBus();
-
-for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => { log('shutting down'); front.close(); process.exit(0); });
 }
+
+module.exports = { handle, applyEnrollment };

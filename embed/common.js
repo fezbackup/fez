@@ -1,8 +1,6 @@
 'use strict';
-// Shared by enroll-queue.js and admin-ui.js: the diagnostic log, the nginx
-// format access log, and the PROXY protocol front that recovers the client.
-
-const net = require('node:net');
+// Logging shared across the one server process: diagnostics, the nginx
+// combined access log for http, and the stream log for piped SMB.
 
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
@@ -25,8 +23,13 @@ function clfQuote(v) {
     .replace(/[\x00-\x1f\x7f]/g, (c) => '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0')) + '"';
 }
 
-// nginx "combined". The query is always dropped and redact() hides anything
-// secret left in the path, because both carry credentials here.
+// Every routed name is <prefix>.<route>, and the prefix is the shared secret.
+function route(servername) {
+  return String(servername || '').replace(/^[^.]+\./, '');
+}
+
+// nginx "combined" plus $ssl_server_name, so the route is on every line. The
+// query is always dropped and redact() hides anything secret left in the path.
 function access(req, res, redact) {
   const at = new Date();
   let bytes = 0; // $body_bytes_sent counts the body only, not the headers
@@ -44,76 +47,17 @@ function access(req, res, redact) {
     console.log(`${addr} - - [${clfTime(at)}] `
       + clfQuote(`${req.method} ${uri} HTTP/${req.httpVersion}`)
       + ` ${res.statusCode} ${bytes} ${clfQuote(req.headers.referer)} `
-      + clfQuote(req.headers['user-agent']));
+      + clfQuote(req.headers['user-agent']) + ' '
+      + clfQuote(route(req.socket.servername)));
   });
 }
 
-const PROXY_MAX = 107; // the v1 spec's longest possible line
-const PROXY_TIMEOUT = 10_000;
-const PROXY_V1 = /^PROXY (TCP4|TCP6) (\S+) (\S+) (\d{1,5}) (\d{1,5})$/;
-const PROXY_V2_SIG = Buffer.from('0d0a0d0a000d0a515549540a', 'hex');
-
-// Reads traefik's PROXY v1 header off the front of a connection and rewrites
-// remoteAddress to the real client, then reports the bytes it consumed.
-// The header is required: without that, anything able to reach the port could
-// skip it and be logged with the proxy's own address instead.
-// Hands back a paused socket with any surplus pushed in front of it, so the
-// caller resumes or pipes once it is ready to read.
-function proxyHeader(sock, done) {
-  let buf = Buffer.alloc(0);
-  const peer = String(sock.remoteAddress || '?').replace(/^::ffff:/, '');
-  const reject = (why) => {
-    log('proxy protocol: refused', peer + ':', why);
-    sock.destroy();
-  };
-  sock.on('error', (err) => log('proxy protocol:', peer, 'socket error:', err.message));
-  sock.setTimeout(PROXY_TIMEOUT, () => reject('no header before the timeout'));
-
-  const onData = (chunk) => {
-    buf = Buffer.concat([buf, chunk]);
-
-    // A v2 header is binary and starts with CRLF, so name it rather than
-    // letting it fail later as a malformed v1 line.
-    const n = Math.min(buf.length, PROXY_V2_SIG.length);
-    if (buf.subarray(0, n).equals(PROXY_V2_SIG.subarray(0, n))) {
-      if (buf.length < PROXY_V2_SIG.length) return;
-      return reject('v2 header, but only v1 is parsed here');
-    }
-
-    const stop = buf.indexOf('\r\n');
-    if (stop < 0) {
-      if (buf.length > PROXY_MAX) reject('header longer than the v1 maximum');
-      return;
-    }
-
-    const line = buf.subarray(0, stop).toString('latin1');
-    const rest = buf.subarray(stop + 2);
-    const found = PROXY_V1.exec(line);
-    // "PROXY UNKNOWN" is legal and carries no address, so keep the socket's.
-    if (!found && !line.startsWith('PROXY UNKNOWN')) return reject('malformed header');
-
-    sock.removeListener('data', onData);
-    sock.setTimeout(0);
-    if (found) {
-      Object.defineProperty(sock, 'remoteAddress', { value: found[2], configurable: true });
-      Object.defineProperty(sock, 'remotePort', { value: Number(found[4]), configurable: true });
-    }
-    // unshift needs a paused stream, so it stays paused until the caller acts.
-    sock.pause();
-    if (rest.length) sock.unshift(rest);
-    done(stop + 2);
-  };
-
-  sock.on('data', onData);
+// nginx stream "basic", labelled: up is from the client, down is to it. src is
+// the port samba sees us dial from, which is how its own log lines correlate.
+function stream(client, startedAt, status, up, down, src) {
+  const seconds = ((Date.now() - startedAt) / 1000).toFixed(3);
+  console.log(`${client} [${clfTime(new Date(startedAt))}] Samba TCP ${status}`
+    + ` ${up} up ${down} down ${seconds}s src ${src}`);
 }
 
-// Fronts an http.Server, which needs the stream flowing again or it reads
-// nothing at all.
-function proxyProtocol(server) {
-  return net.createServer((sock) => proxyHeader(sock, () => {
-    server.emit('connection', sock);
-    sock.resume();
-  }));
-}
-
-module.exports = { log, clfTime, access, proxyHeader, proxyProtocol };
+module.exports = { log, clfTime, access, stream };

@@ -43,7 +43,6 @@ SSH_USER="root"
 NO_AUTOMOUNT="0"
 NO_SSH="0"
 RECOVERY="0"
-MULTIUSER="0"
 ADMIN="0"
 SERVER_ONLY="0"
 LOCAL="0"
@@ -94,16 +93,12 @@ Options:
                       to make new ones. Installs the tunnel and mounts the
                       share exactly as usual, then tells you how to open the
                       backup instead of how to turn Time Machine on.
-      --multiuser     Server side setup option. Enables admin UI and enroll
-                      endpoints, so you can add people from a browser instead of
-                      over SSH. The Mac that installs this is the only one that
-                      can reach the admin page.
       --no-automount  Do not mount the share when finished
       --admin         Make this Mac an administrator: adds its certificate to
                       the server's admin list and switches the admin page on.
-                      Implies --multiuser, and needs SSH access to the server.
-      --server-only   Update the server over ssh and nothing else. Pass --multiuser
-                      as well if the server runs the admin page.
+                      Needs SSH access to the server. Until some Mac is given
+                      this, the admin pages are not served at all.
+      --server-only   Update the server over ssh and nothing else.
       --no-ssh        Set up this Mac only, without touching the server.
                       Use this when someone else runs the server: it prints a
                       certificate to send them, and they add it for you.
@@ -147,8 +142,7 @@ parse_args() {
       --recovery) RECOVERY="1"; shift ;;
       --local) LOCAL="1"; shift ;;
       --uninstall) UNINSTALL="1"; shift ;;
-      --multiuser) MULTIUSER="1"; shift ;;
-      --admin) ADMIN="1"; MULTIUSER="1"; shift ;;
+      --admin) ADMIN="1"; shift ;;
       --server-only) SERVER_ONLY="1"; shift ;;
       --enroll) ENROLL_CODE="${2:-}"; shift 2 ;;
       --share) SHARE_NAME="${2:-}"; shift 2 ;;
@@ -195,15 +189,11 @@ parse_args() {
       die "--server-only touches only the server, so it cannot be used with --no-ssh or --enroll"
     fi
     if [ "$ADMIN" = "1" ]; then
-      die "--admin registers this mac's certificate, which --server-only skips; use --multiuser"
+      die "--admin registers this mac's certificate, which --server-only skips"
     fi
     if [ "$RECOVERY" = "1" ]; then
       die "--recovery only changes what is printed for a mac, and --server-only sets none up"
     fi
-  fi
-
-  if [ "$MULTIUSER" = "1" ] && { [ "$NO_SSH" = "1" ] || [ -n "$ENROLL_CODE" ]; }; then
-    die "--multiuser sets up the server, so it cannot be used with --no-ssh or --enroll"
   fi
 
   if [ -z "$SSH_HOST" ]; then
@@ -343,7 +333,7 @@ register_client_cert() {
   local cert_b64
   cert_b64="$(sudo cat "$CONF_DIR/client-cert.pem" | "$OPENSSL" base64 -A)"
 
-  ssh_run "CERT_B64='$cert_b64' MULTIUSER='$MULTIUSER' ADMIN='$ADMIN' SHARE='$SHARE_NAME' bash -s" <<'REGISTER' || die "could not register the certificate on $SSH_HOST"
+  ssh_run "CERT_B64='$cert_b64' ADMIN='$ADMIN' SHARE='$SHARE_NAME' bash -s" <<'REGISTER' || die "could not register the certificate on $SSH_HOST"
 set -euo pipefail
 mkdir -p /etc/fez
 
@@ -380,11 +370,6 @@ add_to_bundle /etc/fez/client-certs.pem "the client trust list"
 
 if [ "${ADMIN:-0}" = "1" ]; then
   add_to_bundle /etc/fez/admin-certs.pem "the administrator list"
-elif [ "${MULTIUSER:-0}" = "1" ] && [ ! -s /etc/fez/admin-certs.pem ]; then
-  # Whoever sets the server up first gets it, so the page is reachable at all.
-  cp "$NEW" /etc/fez/admin-certs.pem
-  chmod 644 /etc/fez/admin-certs.pem
-  echo "    this Mac is now the administrator for admin.fez.internal"
 fi
 rm -f "$NEW"
 
@@ -400,11 +385,11 @@ REGISTER
 setup_server() {
   step "Setting up the server (this takes a few minutes)"
 
-  server_run "HOST_ADDR='$SSH_HOST' TLS_PORT='$REMOTE_TLS_PORT' SHARE='$SHARE_NAME' MULTIUSER='$MULTIUSER' bash -s" <<'REMOTE'
+  server_run "HOST_ADDR='$SSH_HOST' TLS_PORT='$REMOTE_TLS_PORT' SHARE='$SHARE_NAME' bash -s" <<'REMOTE'
 #!/bin/bash
 #
 # fez server-side setup.
-# Called over ssh by install.sh with HOST_ADDR, TLS_PORT, SHARE and MULTIUSER set.
+# Called over ssh by install.sh with HOST_ADDR, TLS_PORT and SHARE set.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
@@ -443,21 +428,14 @@ mkdir -p /etc/fez /tm
 chmod 700 /etc/fez
 mkdir -p /etc/fez/users
 chmod 700 /etc/fez/users
-# admin-certs.pem is only populated with --multiuser, but it has to exist or
-# docker would create a directory in its place at the mount point.
+# admin-certs.pem stays empty until --admin, but must exist or docker would
+# create a directory in its place at the mount point.
 touch /etc/fez/client-certs.pem /etc/fez/admin-certs.pem /etc/fez/install.sh
-# Pending invitations, written by admin-ui and read by enroll-queue as nobody.
+# Pending invitations.
 [ -s /etc/fez/enrollments.json ] || echo '[]' > /etc/fez/enrollments.json
 chown root:65534 /etc/fez/enrollments.json
 chmod 640 /etc/fez/enrollments.json
 chmod 644 /etc/fez/client-certs.pem /etc/fez/admin-certs.pem /etc/fez/install.sh
-if [ "${MULTIUSER:-0}" = "1" ] && [ ! -s /etc/fez/admin-certs.pem ]; then
-  # First certificate in the bundle, which is the Mac that set this server up.
-  awk '/-----BEGIN CERTIFICATE-----/{n++} n==1 {print} /-----END CERTIFICATE-----/{if (n==1) exit}' \
-    /etc/fez/client-certs.pem > /etc/fez/admin-certs.pem
-  chmod 644 /etc/fez/admin-certs.pem
-fi
-
 if [ ! -f /etc/fez/server-cert.pem ]; then
   echo "--- generating server certificate"
   openssl ecparam -name secp384r1 -genkey -noout -out /etc/fez/server-key.pem
@@ -473,8 +451,8 @@ else
   echo "--- keeping existing server certificate"
 fi
 
-# traefik runs as nobody (65534 in alpine).
-chown 65534:65534 /etc/fez/server-key.pem
+# The server runs as root, so nothing else needs to read this.
+chown root:root /etc/fez/server-key.pem
 chmod 400 /etc/fez/server-key.pem
 
 # Gates every name the server answers on; without it nothing is reachable.
@@ -484,152 +462,11 @@ if [ ! -s /etc/fez/sni-prefix ]; then
 fi
 SNI_PREFIX="$(cat /etc/fez/sni-prefix)"
 
-echo "--- writing traefik configuration"
-mkdir -p /etc/fez/traefik-dynamic
-cat > /etc/fez/traefik.yml <<'TRAEFIK'
-global:
-  checkNewVersion: false
-  sendAnonymousUsage: false
-
-log:
-  # DEBUG logs one line per TCP connection with the real client address.
-  level: DEBUG
-
-entryPoints:
-  fez:
-    address: ":8443"
-    # HTTP-path knobs, unused by our TCP routers; set to silence a v3 warning.
-    http:
-      encodedCharacters:
-        allowEncodedSlash: false
-        allowEncodedBackSlash: false
-        allowEncodedNullCharacter: false
-        allowEncodedSemicolon: false
-        allowEncodedPercent: false
-        allowEncodedQuestionMark: false
-        allowEncodedHash: false
-
-# Copied to tmpfs by the entrypoint, which rewrites it to force a reload.
-providers:
-  file:
-    directory: /tmp/dynamic
-    watch: true
-TRAEFIK
-cat <<'TRAEFIKBASE' | sed "s/__SNI_PREFIX__/$SNI_PREFIX/" > /etc/fez/traefik-dynamic/base.yml
-tcp:
-  routers:
-    samba:
-      entryPoints: [fez]
-      rule: "HostSNI(`__SNI_PREFIX__.fez.internal`)"
-      service: samba
-      # Own options, because default has to stay free of clientAuth.
-      tls:
-        options: clients
-    # Plaintext never reaches a handshake, so clientAuth cannot refuse it.
-    plaintext:
-      entryPoints: [fez]
-      rule: "HostSNI(`*`)"
-      service: blackhole
-    # Priority -1, so this is reached only after every named router misses.
-    unmatched:
-      entryPoints: [fez]
-      rule: "HostSNI(`*`)"
-      service: blackhole
-      tls: {}
-  serversTransports:
-    # v1 is one ascii line, which is all common.js parses.
-    proxyv1:
-      proxyProtocol:
-        version: 1
-  services:
-    samba:
-      loadBalancer:
-        serversTransport: proxyv1
-        servers:
-          - address: "smb-relay:4445"
-    # Accepted and closed at once, so the dial never fails and nothing is logged.
-    blackhole:
-      loadBalancer:
-        servers:
-          - address: "smb-relay:4446"
-
-tls:
-  # Required: without it traefik serves a self-signed cert no client has pinned.
-  stores:
-    default:
-      defaultCertificate:
-        certFile: /etc/fez/server-cert.pem
-        keyFile: /etc/fez/server-key.pem
-  options:
-    # Default advertises acme-tls/1, which is a traefik tell; we use no ACME.
-    # No clientAuth here: go sends every caFiles subject to anyone who asks,
-    # and unmatched SNI resolves to these options.
-    default:
-      minVersion: VersionTLS12
-      alpnProtocols: [http/1.1]
-    clients:
-      minVersion: VersionTLS12
-      alpnProtocols: [http/1.1]
-      clientAuth:
-        caFiles:
-          - /etc/fez/client-certs.pem
-        clientAuthType: RequireAndVerifyClientCert
-TRAEFIKBASE
-if [ "${MULTIUSER:-0}" = "1" ]; then
-  # Quoted heredoc so the backticks in the rules survive; sed splices the gate.
-  cat <<'TRAEFIKMU' | sed "s/__SNI_PREFIX__/$SNI_PREFIX/" > /etc/fez/traefik-dynamic/multiuser.yml
-tcp:
-  routers:
-    enroll:
-      entryPoints: [fez]
-      rule: "HostSNI(`__SNI_PREFIX__.public.fez.internal`)"
-      service: enroll
-      # Own options: an enrolling mac has no trusted certificate yet.
-      tls:
-        options: enroll
-    admin:
-      entryPoints: [fez]
-      rule: "HostSNI(`__SNI_PREFIX__.admin.fez.internal`)"
-      service: admin
-      tls:
-        options: admins
-  services:
-    enroll:
-      loadBalancer:
-        serversTransport: proxyv1
-        servers:
-          - address: "enroll-queue:8000"
-    admin:
-      loadBalancer:
-        serversTransport: proxyv1
-        servers:
-          - address: "admin-ui:8000"
-
-tls:
-  options:
-    enroll:
-      minVersion: VersionTLS12
-      alpnProtocols: [http/1.1]
-    admins:
-      minVersion: VersionTLS12
-      alpnProtocols: [http/1.1]
-      clientAuth:
-        caFiles:
-          - /etc/fez/admin-certs.pem
-        clientAuthType: RequireAndVerifyClientCert
-TRAEFIKMU
-else
-  rm -f /etc/fez/traefik-dynamic/multiuser.yml
-fi
-chmod 644 /etc/fez/traefik.yml /etc/fez/traefik-dynamic/*.yml
-
-echo "--- installing the smb relay"
+echo "--- installing the server"
 cat > /etc/fez/common.js <<'COMMONJS'
 'use strict';
-// Shared by enroll-queue.js and admin-ui.js: the diagnostic log, the nginx
-// format access log, and the PROXY protocol front that recovers the client.
-
-const net = require('node:net');
+// Logging shared across the one server process: diagnostics, the nginx
+// combined access log for http, and the stream log for piped SMB.
 
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
@@ -652,8 +489,13 @@ function clfQuote(v) {
     .replace(/[\x00-\x1f\x7f]/g, (c) => '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0')) + '"';
 }
 
-// nginx "combined". The query is always dropped and redact() hides anything
-// secret left in the path, because both carry credentials here.
+// Every routed name is <prefix>.<route>, and the prefix is the shared secret.
+function route(servername) {
+  return String(servername || '').replace(/^[^.]+\./, '');
+}
+
+// nginx "combined" plus $ssl_server_name, so the route is on every line. The
+// query is always dropped and redact() hides anything secret left in the path.
 function access(req, res, redact) {
   const at = new Date();
   let bytes = 0; // $body_bytes_sent counts the body only, not the headers
@@ -671,188 +513,195 @@ function access(req, res, redact) {
     console.log(`${addr} - - [${clfTime(at)}] `
       + clfQuote(`${req.method} ${uri} HTTP/${req.httpVersion}`)
       + ` ${res.statusCode} ${bytes} ${clfQuote(req.headers.referer)} `
-      + clfQuote(req.headers['user-agent']));
+      + clfQuote(req.headers['user-agent']) + ' '
+      + clfQuote(route(req.socket.servername)));
   });
 }
 
-const PROXY_MAX = 107; // the v1 spec's longest possible line
-const PROXY_TIMEOUT = 10_000;
-const PROXY_V1 = /^PROXY (TCP4|TCP6) (\S+) (\S+) (\d{1,5}) (\d{1,5})$/;
-const PROXY_V2_SIG = Buffer.from('0d0a0d0a000d0a515549540a', 'hex');
-
-// Reads traefik's PROXY v1 header off the front of a connection and rewrites
-// remoteAddress to the real client, then reports the bytes it consumed.
-// The header is required: without that, anything able to reach the port could
-// skip it and be logged with the proxy's own address instead.
-// Hands back a paused socket with any surplus pushed in front of it, so the
-// caller resumes or pipes once it is ready to read.
-function proxyHeader(sock, done) {
-  let buf = Buffer.alloc(0);
-  const peer = String(sock.remoteAddress || '?').replace(/^::ffff:/, '');
-  const reject = (why) => {
-    log('proxy protocol: refused', peer + ':', why);
-    sock.destroy();
-  };
-  sock.on('error', (err) => log('proxy protocol:', peer, 'socket error:', err.message));
-  sock.setTimeout(PROXY_TIMEOUT, () => reject('no header before the timeout'));
-
-  const onData = (chunk) => {
-    buf = Buffer.concat([buf, chunk]);
-
-    // A v2 header is binary and starts with CRLF, so name it rather than
-    // letting it fail later as a malformed v1 line.
-    const n = Math.min(buf.length, PROXY_V2_SIG.length);
-    if (buf.subarray(0, n).equals(PROXY_V2_SIG.subarray(0, n))) {
-      if (buf.length < PROXY_V2_SIG.length) return;
-      return reject('v2 header, but only v1 is parsed here');
-    }
-
-    const stop = buf.indexOf('\r\n');
-    if (stop < 0) {
-      if (buf.length > PROXY_MAX) reject('header longer than the v1 maximum');
-      return;
-    }
-
-    const line = buf.subarray(0, stop).toString('latin1');
-    const rest = buf.subarray(stop + 2);
-    const found = PROXY_V1.exec(line);
-    // "PROXY UNKNOWN" is legal and carries no address, so keep the socket's.
-    if (!found && !line.startsWith('PROXY UNKNOWN')) return reject('malformed header');
-
-    sock.removeListener('data', onData);
-    sock.setTimeout(0);
-    if (found) {
-      Object.defineProperty(sock, 'remoteAddress', { value: found[2], configurable: true });
-      Object.defineProperty(sock, 'remotePort', { value: Number(found[4]), configurable: true });
-    }
-    // unshift needs a paused stream, so it stays paused until the caller acts.
-    sock.pause();
-    if (rest.length) sock.unshift(rest);
-    done(stop + 2);
-  };
-
-  sock.on('data', onData);
+// nginx stream "basic", labelled: up is from the client, down is to it. src is
+// the port samba sees us dial from, which is how its own log lines correlate.
+function stream(client, startedAt, status, up, down, src) {
+  const seconds = ((Date.now() - startedAt) / 1000).toFixed(3);
+  console.log(`${client} [${clfTime(new Date(startedAt))}] Samba TCP ${status}`
+    + ` ${up} up ${down} down ${seconds}s src ${src}`);
 }
 
-// Fronts an http.Server, which needs the stream flowing again or it reads
-// nothing at all.
-function proxyProtocol(server) {
-  return net.createServer((sock) => proxyHeader(sock, () => {
-    server.emit('connection', sock);
-    sock.resume();
-  }));
-}
-
-module.exports = { log, clfTime, access, proxyHeader, proxyProtocol };
+module.exports = { log, clfTime, access, stream };
 COMMONJS
-cat > /etc/fez/smb-relay.js <<'SMBRELAYJS'
+cat > /etc/fez/server.js <<'SERVERJS'
 'use strict';
+// The whole front door: terminates mTLS, routes by SNI, pipes SMB through to
+// samba and serves enroll and admin here. Replaces the tls proxy entirely.
 
-// Sits between traefik and samba to provide per-client connection logs,
-// including bytes written/sent for traffic analysis.
-//
-// A second port accept()'s then close()'s to make traefik's sinkhole log happy.
-
+const tls = require('node:tls');
+const http = require('node:http');
 const net = require('node:net');
-const { log, clfTime, proxyHeader } = require('./common.js');
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const { log, stream } = require('./common.js');
+const admin = require('./admin.js');
+const enroll = require('./enroll.js');
 
-const BIND = '0.0.0.0';
-const PORT = Number(process.env.RELAY_PORT || 4445);
-const SINK_PORT = Number(process.env.SINK_PORT || 4446);
+const CONF = process.env.FEZ_DIR || '/etc/fez';
+const BIND = process.env.BIND || '0.0.0.0';
+const PORT = Number(process.env.PORT || 8443);
 const SAMBA_HOST = process.env.SAMBA_HOST || 'samba';
 const SAMBA_PORT = Number(process.env.SAMBA_PORT || 4445);
+const PREFIX = fs.readFileSync(`${CONF}/sni-prefix`, 'utf8').trim();
 
-// nginx stream "basic": $remote_addr [$time_local] $protocol $status
-// $bytes_sent $bytes_received $session_time
-function access(client, startedAt, status, sent, received) {
-  const seconds = ((Date.now() - startedAt) / 1000).toFixed(3);
-  console.log(`${client} [${clfTime(new Date(startedAt))}] TCP ${status}`
-    + ` ${sent} ${received} ${seconds}`);
+const PEM = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+
+// Each bundle entry is the device certificate itself, so trust is an exact
+// fingerprint match; re-read on mtime, which replaces the old reload signal.
+function bundle(file) {
+  let cache = { mtime: -1, set: new Set() };
+  return () => {
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      return cache.set;
+    }
+    if (stat.mtimeMs === cache.mtime) return cache.set;
+    const set = new Set();
+    for (const block of (fs.readFileSync(file, 'utf8').match(PEM) || [])) {
+      try {
+        set.add(new crypto.X509Certificate(block).fingerprint256);
+      } catch {
+        log('ignoring an unparseable block in', file);
+      }
+    }
+    cache = { mtime: stat.mtimeMs, set };
+    log('trusting', set.size, 'certificate(s) from', file);
+    return set;
+  };
 }
 
-const relay = net.createServer((sock) => {
-  proxyHeader(sock, (headerBytes) => {
-    const client = String(sock.remoteAddress || '-').replace(/^::ffff:/, '');
-    const startedAt = Date.now();
-    const samba = net.connect(SAMBA_PORT, SAMBA_HOST);
-    let connected = false;
-    let status = 200;
-    let logged = false;
+const clients = bundle(`${CONF}/client-certs.pem`);
+const admins = bundle(`${CONF}/admin-certs.pem`);
 
-    const finish = () => {
-      if (logged) return;
-      logged = true;
-      // bytesRead counts the header, which samba is never sent.
-      access(client, startedAt, status, sock.bytesWritten,
-        Math.max(0, sock.bytesRead - headerBytes));
-      sock.destroy();
-      samba.destroy();
-    };
+const ROUTES = new Map([
+  [`${PREFIX}.fez.internal`, 'smb'],
+  [`${PREFIX}.admin.fez.internal`, 'admin'],
+  [`${PREFIX}.public.fez.internal`, 'enroll'],
+]);
 
-    sock.on('close', finish);
-    samba.on('close', finish);
-    sock.on('error', (err) => log('client', client, 'error:', err.message));
-    samba.on('error', (err) => {
-      // 502 only when it never opened, matching what nginx reports upstream.
-      if (!connected) status = 502;
-      log('samba', connected ? 'connection failed' : 'dial refused',
-        'for', client + ':', err.message);
-      finish();
-    });
+const web = http.createServer((req, res) => {
+  if (req.socket.fezRoute === 'admin') return admin.handle(req, res);
+  return enroll.handle(req, res);
+});
+web.headersTimeout = 15_000;
+web.requestTimeout = 30_000;
 
-    samba.on('connect', () => {
-      connected = true;
-      sock.pipe(samba);
-      samba.pipe(sock);
-    });
+// Pipes one authenticated client to samba and logs the session.
+function toSamba(sock, client) {
+  const startedAt = Date.now();
+  const up = net.connect(SAMBA_PORT, SAMBA_HOST);
+  let connected = false;
+  let status = 200;
+  let logged = false;
+  let src = '-'; // captured on connect, because destroy() clears it
+
+  const finish = () => {
+    if (logged) return;
+    logged = true;
+    stream(client, startedAt, status, sock.bytesRead, sock.bytesWritten, src);
+    sock.destroy();
+    up.destroy();
+  };
+
+  sock.on('close', finish);
+  up.on('close', finish);
+  sock.on('error', (err) => log('client', client, 'error:', err.message));
+  up.on('error', (err) => {
+    if (!connected) status = 502;
+    log('samba', connected ? 'connection failed' : 'dial refused', 'for', client + ':', err.message);
+    finish();
   });
+  up.on('connect', () => {
+    connected = true;
+    src = up.localPort;
+    sock.pipe(up);
+    up.pipe(sock);
+  });
+}
+
+const server = tls.createServer({
+  cert: fs.readFileSync(`${CONF}/server-cert.pem`),
+  key: fs.readFileSync(`${CONF}/server-key.pem`),
+  minVersion: 'TLSv1.2',
+  // Asked for on every route, then checked here. No ca is given on purpose:
+  // it is what makes node advertise no CA names, which would be the roster.
+  requestCert: true,
+  rejectUnauthorized: false,
+}, (sock) => {
+  const route = ROUTES.get(sock.servername || '');
+  const client = String(sock.remoteAddress || '-').replace(/^::ffff:/, '');
+  const fingerprint = (sock.getPeerCertificate() || {}).fingerprint256;
+
+  // Anything unrouted is dropped unanswered, so there is nothing to fingerprint.
+  if (!route) return sock.destroy();
+
+  if (route === 'smb') {
+    if (!fingerprint || !clients().has(fingerprint)) {
+      log('refused smb from', client, fingerprint ? 'untrusted certificate' : 'with no certificate');
+      return sock.destroy();
+    }
+    return toSamba(sock, client);
+  }
+
+  if (route === 'admin') {
+    // No admin certificate enrolled means the admin pages are not served at all.
+    if (!admins().size) {
+      log('refused admin from', client + ': no administrator is enrolled');
+      return sock.destroy();
+    }
+    if (!fingerprint || !admins().has(fingerprint)) {
+      log('refused admin from', client, fingerprint ? 'untrusted certificate' : 'with no certificate');
+      return sock.destroy();
+    }
+  }
+
+  sock.fezRoute = route;
+  web.emit('connection', sock);
 });
 
-// Provide a port that accepts then closes, to avoid errors in traefik's log.
-const sink = net.createServer((sock) => {
-  sock.on('error', () => {});
-  sock.resume();
-  sock.end();
+// A plaintext or bad-SNI probe lands here; it got no bytes, so just count it.
+server.on('tlsClientError', (err, sock) => {
+  const peer = sock && sock.remoteAddress ? sock.remoteAddress.replace(/^::ffff:/, '') : '-';
+  log('handshake refused from', peer + ':', err.message.split('\n')[0]);
 });
 
-relay.listen(PORT, BIND, () =>
-  log('smb relay on', BIND + ':' + PORT, '->', SAMBA_HOST + ':' + SAMBA_PORT));
-sink.listen(SINK_PORT, BIND, () => log('sinkhole on', BIND + ':' + SINK_PORT));
+enroll.subscribe(admin.applyEnrollment);
 
-process.on('SIGTERM', () => {
-  relay.close();
-  sink.close();
-  process.exit(0);
+server.listen(PORT, BIND, () => {
+  log('fez on', BIND + ':' + PORT, 'routing', [...ROUTES.keys()].length, 'names');
+  log('smb ->', SAMBA_HOST + ':' + SAMBA_PORT);
 });
-SMBRELAYJS
-chmod 644 /etc/fez/common.js /etc/fez/smb-relay.js
 
-if [ "${MULTIUSER:-0}" = "1" ]; then
-  echo "--- installing the enrollment and admin services"
-  cat > /etc/fez/enroll-queue.js <<'ENROLLQUEUEJS'
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.on(signal, () => {
+    log('shutting down');
+    server.close();
+    process.exit(0);
+  });
+}
+SERVERJS
+cat > /etc/fez/enroll.js <<'ENROLLJS'
 'use strict';
-// fez enroll-queue. Lets a new Mac hand over its cert without ssh access.
-// Port 8000 is internet facing via the tls proxy and trades a code for an enrollment;
-// 8001 streams events to admin-ui, which owns the pending invitations.
+// Lets a new Mac hand over its cert without ssh access: trades an invitation
+// code for an enrollment. server.js routes the public SNI here.
 
-const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
-const { log, access, proxyProtocol } = require('./common.js');
-
-const PUBLIC_PORT = Number(process.env.PUBLIC_PORT || 8000);
-const PRIVILEGED_PORT = Number(process.env.PRIVILEGED_PORT || 8001);
-const BIND = process.env.BIND || '0.0.0.0';
+const { log, access } = require('./common.js');
 
 // A certificate is ~1-2 KB. Anything much larger is not a certificate.
 const MAX_BODY = 16 * 1024;
-const MAX_BACKLOG = 1000;
 const CODE_PATTERN = /^[a-f0-9]{32}$/;
 const ENROLL_FILE = process.env.ENROLL_FILE || '/etc/fez/enrollments.json';
 
 let cache = { mtime: -1, byHash: new Map() }; // stat-time cache of ENROLL_FILE
-const listeners = new Set(); // admin-ui connections
-
 
 function json(res, status, body) {
   const payload = Buffer.from(JSON.stringify(body));
@@ -923,32 +772,21 @@ function pendingByHash() {
   return byHash;
 }
 
-// Held in case admin-ui has disconnected, so the share is still added.
-const backlog = [];
+// Set by server.js to admin.applyEnrollment; one process, so no bus.
+let subscriber = null;
 
-// Send event to connected admin-ui container.
 function publish(event) {
-  const line = JSON.stringify(event) + '\n';
-  if (!listeners.size) {
-    backlog.push(line);
-    if (backlog.length > MAX_BACKLOG) backlog.shift();
-    log('nobody on the bus, holding', backlog.length, 'event(s)');
+  if (!subscriber) {
+    log('no subscriber for', event.type, 'event');
     return;
   }
-  for (const res of listeners) {
-    try {
-      res.write(line);
-    } catch { // tried to write to closed listener
-      listeners.delete(res);
-    }
-  }
+  subscriber(event);
 }
 
 // ---------------------------------------------------------------- public ----
 
-// This server listens on the public internet and implements 1 route:
-// POST /enroll/<code>
-const publicServer = http.createServer(async (req, res) => {
+// Internet facing, one route: PUT /enroll/<code>
+async function handle(req, res) {
   access(req, res, (uri) => uri.replace(/^(\/enroll\/).+$/, '$1<code>'));
   const url = new URL(req.url, 'http://localhost');
   const match = url.pathname.match(/^\/enroll\/([^/]+)$/);
@@ -1008,82 +846,28 @@ const publicServer = http.createServer(async (req, res) => {
   log('enrolled', entry.user, parsed.fingerprint256);
 
   json(res, 200, { user: entry.user, password });
-});
-
-// ----------------------------------------------------------- privileged ----
-
-// This server listens on a private port that only admin-ui can connect
-// to and listen for events on.
-const privilegedServer = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://localhost');
-
-  if (req.method === 'GET' && url.pathname === '/bus') {
-    res.writeHead(200, {
-      'content-type': 'application/x-ndjson',
-      'cache-control': 'no-store',
-      connection: 'keep-alive',
-    });
-    listeners.add(res);
-    log('bus listener attached, now', listeners.size);
-    while (backlog.length) res.write(backlog.shift());
-    req.on('close', () => {
-      listeners.delete(res);
-      log('bus listener gone, now', listeners.size);
-    });
-    return;
-  }
-
-  json(res, 404, { error: 'not found' });
-});
-
-// Don't let a slow client hold a connection open forever.
-for (const server of [publicServer, privilegedServer]) {
-  server.headersTimeout = 10_000;
-  server.requestTimeout = 30_000;
 }
 
-// The bus is long lived, so it opts out of the request timeout.
-privilegedServer.requestTimeout = 0;
-
-// Only the public port is proxied; admin-ui dials the privileged port direct.
-const publicFront = proxyProtocol(publicServer);
-publicFront.listen(PUBLIC_PORT, BIND, () =>
-  log('public port', PUBLIC_PORT, '(enroll only, proxy protocol)'));
-privilegedServer.listen(PRIVILEGED_PORT, BIND, () =>
-  log('privileged port', PRIVILEGED_PORT));
-
-for (const signal of ['SIGTERM', 'SIGINT']) {
-  process.on(signal, () => {
-    log('shutting down');
-    publicFront.close();
-    privilegedServer.close();
-    process.exit(0);
-  });
-}
-ENROLLQUEUEJS
-  cat > /etc/fez/admin-ui.js <<'ADMINUIJS'
+module.exports = { handle, subscribe: (fn) => { subscriber = fn; } };
+ENROLLJS
+cat > /etc/fez/admin.js <<'ADMINJS'
 'use strict';
 
-// fez admin-ui. Only accessible through the tls proxy with an admin cert.
-// Lists and creates shares, and watches enroll-queue's bus to
-// trust new certs.
+// Admin pages, reached only with an admin cert. Lists and creates shares,
+// and trusts certs handed over by enroll.js.
 
-const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
-const { log, access, proxyProtocol } = require('./common.js');
+const { log, access } = require('./common.js');
 
-const PORT = Number(process.env.PORT || 8000);
-const BIND = process.env.BIND || '0.0.0.0';
 const CONF_DIR = process.env.FEZ_DIR || '/etc/fez';
 const USERS_DIR = path.join(CONF_DIR, 'users');
 const CLIENT_CERTS = path.join(CONF_DIR, 'client-certs.pem');
 const DATA_DIR = process.env.TM_DATA_DIR || '/tm';
 const INSTALLER = process.env.FEZ_INSTALLER || '/app/install.sh';
 const SERVER_CERT = process.env.FEZ_SERVER_CERT || path.join(CONF_DIR, 'server-cert.pem');
-const ENROLL_QUEUE = process.env.ENROLL_QUEUE || 'http://enroll-queue:8001';
 const SNI_PREFIX = process.env.SNI_PREFIX || '';
 const ENROLL_FILE = process.env.ENROLL_FILE || path.join(CONF_DIR, 'enrollments.json');
 const ENROLL_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -1101,7 +885,6 @@ const QUOTA_PATTERN = /^[0-9]{1,6} ?[GTM]$/i;
 
 /** Shown once after a share is created, so the admin can copy the details. */
 let lastInvite = null;
-
 
 // ------------------------------------------------------------- the shares ---
 
@@ -1380,11 +1163,8 @@ function listening(name) {
 
 // Which container holds each log, by the hostname compose gave it.
 const LOG_SOURCES = {
-  tls: 'tls',
+  fez: 'fez',
   samba: 'samba',
-  'smb-relay': 'smb-relay',
-  'enroll-queue': 'enroll-queue',
-  'admin-ui': 'admin-ui',
 };
 
 // Ids change on every recreate, so resolve by hostname from docker's own dir.
@@ -1413,20 +1193,6 @@ function containerIdFor(hostname) {
     }
   }
   return best;
-}
-
-// Terminal control, which a hostile log line could use to drive a viewer's tty.
-const TTY_SEQUENCES = new RegExp(
-  // A newline ends an unterminated string, so one bad line cannot eat the rest.
-  '\\x1b[\\]PX^_][^\\x07\\x1b\\n]{0,1024}(?:\\x07|\\x1b\\\\)?' // OSC, DCS, SOS, PM, APC
-  + '|\\x1b\\[[0-?]*[ -/]*[@-~]' // CSI
-  + '|\\x1b[ -/]*[0-~]', // every other escape: intermediates then a final byte
-  'g');
-// Tab and newline survive; CR goes, since overwriting a line can hide content.
-const TTY_CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
-
-function ttySafe(text) {
-  return text.replace(TTY_SEQUENCES, '').replace(TTY_CONTROLS, '');
 }
 
 // Tail of the live log; a line that will not parse is printed as it is.
@@ -1490,47 +1256,6 @@ function applyEnrollment(event) {
 
   // Spending it here, not in enroll-queue, is what makes a code single use.
   writeEnrollments(readEnrollments().filter((e) => e.hash !== invite.hash));
-
-  reloadTls();
-}
-
-function reloadTls() {
-  poke('tls');
-}
-
-function listenToBus() {
-  const url = new URL('/bus', ENROLL_QUEUE);
-  const req = http.request(
-    { method: 'GET', hostname: url.hostname, port: url.port, path: '/bus' },
-    (res) => {
-      log('bus connected');
-      let buffer = '';
-      res.on('data', (chunk) => {
-        buffer += chunk;
-        let index;
-        while ((index = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, index).trim();
-          buffer = buffer.slice(index + 1);
-          if (!line) continue;
-          try {
-            const event = JSON.parse(line);
-            if (event.type === 'enroll') applyEnrollment(event);
-          } catch (err) {
-            log('bad bus event:', err.message);
-          }
-        }
-      });
-      res.on('end', () => {
-        log('bus closed, reconnecting');
-        setTimeout(listenToBus, 2000);
-      });
-    },
-  );
-  req.on('error', (err) => {
-    log('bus error:', err.message);
-    setTimeout(listenToBus, 2000);
-  });
-  req.end();
 }
 
 // ------------------------------------------------------------------- ui -----
@@ -1728,12 +1453,11 @@ async function renderHome(error) {
     : '';
 
   // A dead watcher means reloads silently stop, so say so up front.
-  const asleep = ['tls', 'samba'].filter((n) => !listening(n));
-  const watchers = asleep.length
-    ? `<div class="banner err"><h3>reloads are not getting through</h3>
-       <p>Nothing is watching ${escapeHtml(asleep.join(' or '))}, so changes made
-       here will not reach ${asleep.length > 1 ? 'those containers' : 'that container'}.</p></div>`
-    : '';
+  const watchers = listening('samba')
+    ? ''
+    : `<div class="banner err"><h3>reloads are not getting through</h3>
+       <p>Nothing is watching the samba fifo, so share changes made here will
+       not reach it.</p></div>`;
 
   return page(`${banner}${errorBox}${watchers}
 <h2>shares</h2>
@@ -1755,7 +1479,7 @@ ${pendingRows}
 
 <h2>view logs</h2>
 <p class="muted">
-${Object.keys(LOG_SOURCES).map((n) => `<a href="/logs/${n}${(n == "tls" ? "?tty=1" : "")}">${n}</a>`).join(' &middot; ')}
+${Object.keys(LOG_SOURCES).map((n) => `<a href="/logs/${n}">${n}</a>`).join(' &middot; ')}
 </p>
 
 <h2>disable admin interface</h2>
@@ -1878,7 +1602,6 @@ const POSTS = {
     const fp = (form.fingerprint || '').trim();
     if (!/^[A-F0-9]{2}(:[A-F0-9]{2}){31}$/.test(fp)) throw new Error('that is not a fingerprint');
     revokeCertificate(fp);
-    if (SIGNAL_PROCESSES) reloadTls();
   },
 
   '/cancel': async (form) => {
@@ -1921,7 +1644,7 @@ const POSTS = {
   },
 };
 
-const server = http.createServer(async (req, res) => {
+async function handle(req, res) {
   access(req, res);
   const url = new URL(req.url, 'http://localhost');
   const send = (status, type, body) => {
@@ -1986,12 +1709,8 @@ const server = http.createServer(async (req, res) => {
       }
       const id = containerIdFor(LOG_SOURCES[name]);
       if (!id) return send(503, 'text/plain', `no running ${name} container found\n`);
-      // ?tty=true strips terminal control for anything piped straight to a shell.
-      const tty = url.searchParams.has('tty')
-        && !/^(0|false|no)$/i.test(url.searchParams.get('tty'));
       try {
-        const body = tailLog(id) || '(the log is empty)\n';
-        return send(200, 'text/plain; charset=utf-8', tty ? ttySafe(body) : body);
+        return send(200, 'text/plain; charset=utf-8', tailLog(id) || '(the log is empty)\n');
       } catch (err) {
         return send(503, 'text/plain', `could not read the ${name} log: ${err.message}\n`);
       }
@@ -2018,21 +1737,11 @@ const server = http.createServer(async (req, res) => {
     log('request failed:', err.message);
     send(500, 'text/plain', 'internal error\n');
   }
-});
-
-server.headersTimeout = 15_000;
-const front = proxyProtocol(server);
-front.listen(PORT, BIND, () =>
-  log('admin ui on', BIND + ':' + PORT, '(proxy protocol)'));
-listenToBus();
-
-for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => { log('shutting down'); front.close(); process.exit(0); });
 }
-ADMINUIJS
 
-  chmod 644 /etc/fez/enroll-queue.js /etc/fez/admin-ui.js
-fi
+module.exports = { handle, applyEnrollment };
+ADMINJS
+chmod 644 /etc/fez/common.js /etc/fez/server.js /etc/fez/enroll.js /etc/fez/admin.js
 
 echo "--- setting up share '$SHARE'"
 SHARE_CREATED=0
@@ -2187,42 +1896,7 @@ fi
 
 exec smbd --foreground --no-process-group --debug-stdout
 TMENTRY
-cat > /etc/fez/traefik-entrypoint <<'TRAEFIKENTRY'
-#!/bin/sh
-# Copies the dynamic config to tmpfs, then runs traefik in the foreground.
-set -eu
-
-SRC=/etc/fez/traefik-dynamic
-DST=/tmp/dynamic
-
-sync_config() {
-  mkdir -p "$DST" || return 1
-  for f in "$SRC"/*.yml; do
-    [ -e "$f" ] || continue
-    cp "$f" "$DST/$(basename "$f")" || return 1
-  done
-}
-
-sync_config || { echo "ERROR: could not stage the traefik configuration" >&2; exit 1; }
-
-# admin-ui pokes the fifo after changing a CA bundle; rewriting the watched
-# files makes traefik rebuild its TLS options and re-read them.
-if [ -p /signals/tls ]; then
-  (
-    exec 3<> /signals/tls
-    while read -r _ <&3; do
-      if sync_config; then
-        echo "--- traefik config restaged"
-      else
-        echo "WARNING: nudge ignored, config left as it was" >&2
-      fi
-    done
-  ) &
-fi
-
-exec traefik --configFile=/etc/fez/traefik.yml
-TRAEFIKENTRY
-chmod 755 /etc/fez/timemachine-entrypoint /etc/fez/traefik-entrypoint
+chmod 755 /etc/fez/timemachine-entrypoint
 
 # Empty on purpose: the inline dockerfile copies nothing.
 mkdir -p /etc/fez/build
@@ -2231,18 +1905,11 @@ mkdir -p /etc/fez/build
 # nothing listening fails at once instead of being lost.
 mkdir -p /etc/fez/signals
 chmod 700 /etc/fez/signals
-[ -p /etc/fez/signals/tls ] || { rm -f /etc/fez/signals/tls; mkfifo /etc/fez/signals/tls; }
 [ -p /etc/fez/signals/samba ] || { rm -f /etc/fez/signals/samba; mkfifo /etc/fez/signals/samba; }
-# traefik reads as nobody and needs rw for the 3<> open; root writes as other.
-chown 65534:65534 /etc/fez/signals/tls
-chmod 622 /etc/fez/signals/tls
 chown root:root /etc/fez/signals/samba
 chmod 600 /etc/fez/signals/samba
 
 echo "--- writing docker-compose.yml"
-
-TLS_DEPENDS="      - samba
-      - smb-relay"
 
 cat > /etc/fez/docker-compose.yml <<COMPOSE
 x-logging: &fez-logging
@@ -2284,71 +1951,22 @@ services:
     networks:
       - smb
 
-  # Samba speaks no PROXY protocol, so this recovers the client and logs it.
-  smb-relay:
+  # Everything else: terminates mTLS, routes by SNI, serves enroll and admin.
+  fez:
     image: fez-node:local
+    # Official alpine plus node, nothing else.
     build:
       context: ./build
       dockerfile_inline: |
         FROM alpine:3.24
         RUN apk add --no-cache nodejs
-    container_name: fez-smb-relay
-    hostname: smb-relay
+    container_name: fez
+    hostname: fez
     restart: always
     logging: *fez-logging
     depends_on:
       - samba
-    command: ["node", "/app/smb-relay.js"]
-    user: "nobody"
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    volumes:
-      - /etc/fez/common.js:/app/common.js:ro
-      - /etc/fez/smb-relay.js:/app/smb-relay.js:ro
-    networks:
-      - smb
-COMPOSE
-
-if [ "${MULTIUSER:-0}" = "1" ]; then
-  cat >> /etc/fez/docker-compose.yml <<COMPOSE
-
-  # Unauthenticated internet-facing endpoint for enroll codes.
-  enroll-queue:
-    image: fez-node:local
-    pull_policy: never
-    container_name: fez-enroll-queue
-    hostname: enroll-queue
-    restart: always
-    logging: *fez-logging
-    command: ["node", "/app/enroll-queue.js"]
-    user: "nobody"
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    volumes:
-      - /etc/fez/common.js:/app/common.js:ro
-      - /etc/fez/enroll-queue.js:/app/enroll-queue.js:ro
-      - /etc/fez/enrollments.json:/etc/fez/enrollments.json:ro
-    networks:
-      - control
-
-  # Requires an admin cert to access, very privileged. Writes share config
-  # owns directories under /tm for other uids, and signals the other containers.
-  admin-ui:
-    image: fez-node:local
-    pull_policy: never
-    container_name: fez-admin-ui
-    hostname: admin-ui
-    restart: always
-    logging: *fez-logging
-    depends_on:
-      - enroll-queue
-    command: ["node", "/app/admin-ui.js"]
+    command: ["node", "/app/server.js"]
     read_only: true
     cap_drop:
       - ALL
@@ -2358,79 +1976,36 @@ if [ "${MULTIUSER:-0}" = "1" ]; then
     security_opt:
       - no-new-privileges:true
     environment:
-      - ENROLL_QUEUE=http://enroll-queue:8001
       - SERVER_ADDRESS=${HOST_ADDR}
       - SNI_PREFIX=${SNI_PREFIX}
+    ports:
+      - "${TLS_PORT}:8443"
     volumes:
       - /etc/fez/common.js:/app/common.js:ro
-      - /etc/fez/admin-ui.js:/app/admin-ui.js:ro
+      - /etc/fez/server.js:/app/server.js:ro
+      - /etc/fez/admin.js:/app/admin.js:ro
+      - /etc/fez/enroll.js:/app/enroll.js:ro
       - /etc/fez/install.sh:/app/install.sh:ro
-      # Public cert, read to pin the installer we hand out.
+      - /etc/fez/sni-prefix:/etc/fez/sni-prefix:ro
       - /etc/fez/server-cert.pem:/etc/fez/server-cert.pem:ro
+      - /etc/fez/server-key.pem:/etc/fez/server-key.pem:ro
       - /etc/fez/users:/etc/fez/users
       - /etc/fez/client-certs.pem:/etc/fez/client-certs.pem
+      - /etc/fez/admin-certs.pem:/etc/fez/admin-certs.pem
       - /etc/fez/enrollments.json:/etc/fez/enrollments.json
-      - /etc/fez/signals/tls:/signals/tls
       - /etc/fez/signals/samba:/signals/samba
       - /tm:/tm # writable, for creating share folders
       # Container logs for the admin page
       - /var/lib/docker/containers:/var/lib/docker/containers:ro
     networks:
-      - control
-COMPOSE
-  TLS_DEPENDS="$TLS_DEPENDS
-      - enroll-queue
-      - admin-ui"
-fi
-
-cat >> /etc/fez/docker-compose.yml <<COMPOSE
-  tls:
-    image: fez-tls:local
-    build:
-      context: ./build
-      dockerfile_inline: |
-        FROM alpine:3.24
-        RUN apk add --no-cache traefik
-    container_name: fez-tls
-    hostname: tls
-    restart: always
-    logging: *fez-logging
-    depends_on:
-${TLS_DEPENDS}
-    user: "nobody"
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    entrypoint: ["/bin/sh", "/entrypoint.sh"]
-    tmpfs:
-      - /tmp
-    ports:
-      - "${TLS_PORT}:8443"
-    volumes:
-      - /etc/fez/traefik.yml:/etc/fez/traefik.yml:ro
-      - /etc/fez/traefik-dynamic:/etc/fez/traefik-dynamic:ro
-      - /etc/fez/traefik-entrypoint:/entrypoint.sh:ro
-      - /etc/fez/server-cert.pem:/etc/fez/server-cert.pem:ro
-      - /etc/fez/server-key.pem:/etc/fez/server-key.pem:ro
-      - /etc/fez/client-certs.pem:/etc/fez/client-certs.pem:ro
-      - /etc/fez/admin-certs.pem:/etc/fez/admin-certs.pem:ro
-      # dumb fifo for signaling to reload config
-      - /etc/fez/signals/tls:/signals/tls
-    networks:
-      # belongs to all the networks
       - smb
-      - control
       - edge
 COMPOSE
 
 cat >> /etc/fez/docker-compose.yml <<'COMPOSE'
 networks:
-  # No egress internal-only networks
+  # No egress; only edge carries the published port.
   smb:
-    internal: true
-  control:
     internal: true
   edge:
 COMPOSE
@@ -2775,15 +2350,14 @@ PLIST
 
   say "listening on $LOOPBACK_IP:$LOCAL_PORT"
 
-  if [ "$MULTIUSER" = "1" ]; then
-    # --admin switches it on; otherwise a re-run leaves it as you had it.
-    local admin_mode=off
-    if [ "$ADMIN" = "1" ]; then
-      admin_mode=on
-    elif [ -f "$LAUNCHD_DIR/$ADMIN_LABEL.plist" ]; then
-      admin_mode=keep
-    fi
-    install_plist "$ADMIN_LABEL" "$admin_mode" <<PLIST
+  # --admin switches it on; otherwise a re-run leaves it as you had it.
+  local admin_mode=off
+  if [ "$ADMIN" = "1" ]; then
+    admin_mode=on
+  elif [ -f "$LAUNCHD_DIR/$ADMIN_LABEL.plist" ]; then
+    admin_mode=keep
+  fi
+  install_plist "$ADMIN_LABEL" "$admin_mode" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -2821,11 +2395,10 @@ PLIST
 </dict>
 </plist>
 PLIST
-    if sudo launchctl print "system/$ADMIN_LABEL" > /dev/null 2>&1; then
-      say "admin page running at http://$LOOPBACK_IP:$ADMIN_LOCAL_PORT/"
-    else
-      say "admin page installed but switched off"
-    fi
+  if sudo launchctl print "system/$ADMIN_LABEL" > /dev/null 2>&1; then
+    say "admin page running at http://$LOOPBACK_IP:$ADMIN_LOCAL_PORT/"
+  else
+    say "admin page installed but switched off"
   fi
 }
 
@@ -2956,20 +2529,18 @@ BANNER
 BANNER
   fi
 
-  if [ "$MULTIUSER" = "1" ]; then
-    local admin_state
-    if [ "$ADMIN" = "1" ]; then
-      admin_state="  The admin page is running at ${BOLD}http://$LOOPBACK_IP:$ADMIN_LOCAL_PORT/${RESET} on this Mac."
-    else
-      admin_state="  The admin page is off. Switch it on with:
+  local admin_state
+  if [ "$ADMIN" = "1" ]; then
+    admin_state="  The admin page is running at ${BOLD}http://$LOOPBACK_IP:$ADMIN_LOCAL_PORT/${RESET} on this Mac."
+  else
+    admin_state="  The admin page is off, and the server does not serve it until some
+  Mac is given --admin. Switch this one on with:
 
     sudo launchctl enable system/$ADMIN_LABEL
-    sudo launchctl bootstrap system $LAUNCHD_DIR/$ADMIN_LABEL.plist
+    sudo launchctl bootstrap system $LAUNCHD_DIR/$ADMIN_LABEL.plist"
+  fi
 
-  then open ${BOLD}http://$LOOPBACK_IP:$ADMIN_LOCAL_PORT/${RESET} on this Mac."
-    fi
-
-    cat <<BANNER
+  cat <<BANNER
 
 ${BOLD}Adding other people${RESET}
 
@@ -2978,7 +2549,6 @@ $admin_state
   This page lists the shares and how much each is using, and the Add button creates
   one and gives you an invitation code to send.
 BANNER
-  fi
 
   printf '\n'
 }

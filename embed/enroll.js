@@ -1,26 +1,17 @@
 'use strict';
-// fez enroll-queue. Lets a new Mac hand over its cert without ssh access.
-// Port 8000 is internet facing via the tls proxy and trades a code for an enrollment;
-// 8001 streams events to admin-ui, which owns the pending invitations.
+// Lets a new Mac hand over its cert without ssh access: trades an invitation
+// code for an enrollment. server.js routes the public SNI here.
 
-const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
-const { log, access, proxyProtocol } = require('./common.js');
-
-const PUBLIC_PORT = Number(process.env.PUBLIC_PORT || 8000);
-const PRIVILEGED_PORT = Number(process.env.PRIVILEGED_PORT || 8001);
-const BIND = process.env.BIND || '0.0.0.0';
+const { log, access } = require('./common.js');
 
 // A certificate is ~1-2 KB. Anything much larger is not a certificate.
 const MAX_BODY = 16 * 1024;
-const MAX_BACKLOG = 1000;
 const CODE_PATTERN = /^[a-f0-9]{32}$/;
 const ENROLL_FILE = process.env.ENROLL_FILE || '/etc/fez/enrollments.json';
 
 let cache = { mtime: -1, byHash: new Map() }; // stat-time cache of ENROLL_FILE
-const listeners = new Set(); // admin-ui connections
-
 
 function json(res, status, body) {
   const payload = Buffer.from(JSON.stringify(body));
@@ -91,32 +82,21 @@ function pendingByHash() {
   return byHash;
 }
 
-// Held in case admin-ui has disconnected, so the share is still added.
-const backlog = [];
+// Set by server.js to admin.applyEnrollment; one process, so no bus.
+let subscriber = null;
 
-// Send event to connected admin-ui container.
 function publish(event) {
-  const line = JSON.stringify(event) + '\n';
-  if (!listeners.size) {
-    backlog.push(line);
-    if (backlog.length > MAX_BACKLOG) backlog.shift();
-    log('nobody on the bus, holding', backlog.length, 'event(s)');
+  if (!subscriber) {
+    log('no subscriber for', event.type, 'event');
     return;
   }
-  for (const res of listeners) {
-    try {
-      res.write(line);
-    } catch { // tried to write to closed listener
-      listeners.delete(res);
-    }
-  }
+  subscriber(event);
 }
 
 // ---------------------------------------------------------------- public ----
 
-// This server listens on the public internet and implements 1 route:
-// POST /enroll/<code>
-const publicServer = http.createServer(async (req, res) => {
+// Internet facing, one route: PUT /enroll/<code>
+async function handle(req, res) {
   access(req, res, (uri) => uri.replace(/^(\/enroll\/).+$/, '$1<code>'));
   const url = new URL(req.url, 'http://localhost');
   const match = url.pathname.match(/^\/enroll\/([^/]+)$/);
@@ -176,55 +156,6 @@ const publicServer = http.createServer(async (req, res) => {
   log('enrolled', entry.user, parsed.fingerprint256);
 
   json(res, 200, { user: entry.user, password });
-});
-
-// ----------------------------------------------------------- privileged ----
-
-// This server listens on a private port that only admin-ui can connect
-// to and listen for events on.
-const privilegedServer = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://localhost');
-
-  if (req.method === 'GET' && url.pathname === '/bus') {
-    res.writeHead(200, {
-      'content-type': 'application/x-ndjson',
-      'cache-control': 'no-store',
-      connection: 'keep-alive',
-    });
-    listeners.add(res);
-    log('bus listener attached, now', listeners.size);
-    while (backlog.length) res.write(backlog.shift());
-    req.on('close', () => {
-      listeners.delete(res);
-      log('bus listener gone, now', listeners.size);
-    });
-    return;
-  }
-
-  json(res, 404, { error: 'not found' });
-});
-
-// Don't let a slow client hold a connection open forever.
-for (const server of [publicServer, privilegedServer]) {
-  server.headersTimeout = 10_000;
-  server.requestTimeout = 30_000;
 }
 
-// The bus is long lived, so it opts out of the request timeout.
-privilegedServer.requestTimeout = 0;
-
-// Only the public port is proxied; admin-ui dials the privileged port direct.
-const publicFront = proxyProtocol(publicServer);
-publicFront.listen(PUBLIC_PORT, BIND, () =>
-  log('public port', PUBLIC_PORT, '(enroll only, proxy protocol)'));
-privilegedServer.listen(PRIVILEGED_PORT, BIND, () =>
-  log('privileged port', PRIVILEGED_PORT));
-
-for (const signal of ['SIGTERM', 'SIGINT']) {
-  process.on(signal, () => {
-    log('shutting down');
-    publicFront.close();
-    privilegedServer.close();
-    process.exit(0);
-  });
-}
+module.exports = { handle, subscribe: (fn) => { subscriber = fn; } };

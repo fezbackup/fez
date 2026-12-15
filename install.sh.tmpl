@@ -43,7 +43,6 @@ SSH_USER="root"
 NO_AUTOMOUNT="0"
 NO_SSH="0"
 RECOVERY="0"
-MULTIUSER="0"
 ADMIN="0"
 SERVER_ONLY="0"
 LOCAL="0"
@@ -94,16 +93,12 @@ Options:
                       to make new ones. Installs the tunnel and mounts the
                       share exactly as usual, then tells you how to open the
                       backup instead of how to turn Time Machine on.
-      --multiuser     Server side setup option. Enables admin UI and enroll
-                      endpoints, so you can add people from a browser instead of
-                      over SSH. The Mac that installs this is the only one that
-                      can reach the admin page.
       --no-automount  Do not mount the share when finished
       --admin         Make this Mac an administrator: adds its certificate to
                       the server's admin list and switches the admin page on.
-                      Implies --multiuser, and needs SSH access to the server.
-      --server-only   Update the server over ssh and nothing else. Pass --multiuser
-                      as well if the server runs the admin page.
+                      Needs SSH access to the server. Until some Mac is given
+                      this, the admin pages are not served at all.
+      --server-only   Update the server over ssh and nothing else.
       --no-ssh        Set up this Mac only, without touching the server.
                       Use this when someone else runs the server: it prints a
                       certificate to send them, and they add it for you.
@@ -147,8 +142,7 @@ parse_args() {
       --recovery) RECOVERY="1"; shift ;;
       --local) LOCAL="1"; shift ;;
       --uninstall) UNINSTALL="1"; shift ;;
-      --multiuser) MULTIUSER="1"; shift ;;
-      --admin) ADMIN="1"; MULTIUSER="1"; shift ;;
+      --admin) ADMIN="1"; shift ;;
       --server-only) SERVER_ONLY="1"; shift ;;
       --enroll) ENROLL_CODE="${2:-}"; shift 2 ;;
       --share) SHARE_NAME="${2:-}"; shift 2 ;;
@@ -195,15 +189,11 @@ parse_args() {
       die "--server-only touches only the server, so it cannot be used with --no-ssh or --enroll"
     fi
     if [ "$ADMIN" = "1" ]; then
-      die "--admin registers this mac's certificate, which --server-only skips; use --multiuser"
+      die "--admin registers this mac's certificate, which --server-only skips"
     fi
     if [ "$RECOVERY" = "1" ]; then
       die "--recovery only changes what is printed for a mac, and --server-only sets none up"
     fi
-  fi
-
-  if [ "$MULTIUSER" = "1" ] && { [ "$NO_SSH" = "1" ] || [ -n "$ENROLL_CODE" ]; }; then
-    die "--multiuser sets up the server, so it cannot be used with --no-ssh or --enroll"
   fi
 
   if [ -z "$SSH_HOST" ]; then
@@ -343,7 +333,7 @@ register_client_cert() {
   local cert_b64
   cert_b64="$(sudo cat "$CONF_DIR/client-cert.pem" | "$OPENSSL" base64 -A)"
 
-  ssh_run "CERT_B64='$cert_b64' MULTIUSER='$MULTIUSER' ADMIN='$ADMIN' SHARE='$SHARE_NAME' bash -s" <<'REGISTER' || die "could not register the certificate on $SSH_HOST"
+  ssh_run "CERT_B64='$cert_b64' ADMIN='$ADMIN' SHARE='$SHARE_NAME' bash -s" <<'REGISTER' || die "could not register the certificate on $SSH_HOST"
 set -euo pipefail
 mkdir -p /etc/fez
 
@@ -380,11 +370,6 @@ add_to_bundle /etc/fez/client-certs.pem "the client trust list"
 
 if [ "${ADMIN:-0}" = "1" ]; then
   add_to_bundle /etc/fez/admin-certs.pem "the administrator list"
-elif [ "${MULTIUSER:-0}" = "1" ] && [ ! -s /etc/fez/admin-certs.pem ]; then
-  # Whoever sets the server up first gets it, so the page is reachable at all.
-  cp "$NEW" /etc/fez/admin-certs.pem
-  chmod 644 /etc/fez/admin-certs.pem
-  echo "    this Mac is now the administrator for admin.fez.internal"
 fi
 rm -f "$NEW"
 
@@ -400,7 +385,7 @@ REGISTER
 setup_server() {
   step "Setting up the server (this takes a few minutes)"
 
-  server_run "HOST_ADDR='$SSH_HOST' TLS_PORT='$REMOTE_TLS_PORT' SHARE='$SHARE_NAME' MULTIUSER='$MULTIUSER' bash -s" <<'REMOTE'
+  server_run "HOST_ADDR='$SSH_HOST' TLS_PORT='$REMOTE_TLS_PORT' SHARE='$SHARE_NAME' bash -s" <<'REMOTE'
 @@EMBED:setup-server.sh@@
 REMOTE
 
@@ -647,22 +632,20 @@ PLIST
 
   say "listening on $LOOPBACK_IP:$LOCAL_PORT"
 
-  if [ "$MULTIUSER" = "1" ]; then
-    # --admin switches it on; otherwise a re-run leaves it as you had it.
-    local admin_mode=off
-    if [ "$ADMIN" = "1" ]; then
-      admin_mode=on
-    elif [ -f "$LAUNCHD_DIR/$ADMIN_LABEL.plist" ]; then
-      admin_mode=keep
-    fi
-    install_plist "$ADMIN_LABEL" "$admin_mode" <<PLIST
+  # --admin switches it on; otherwise a re-run leaves it as you had it.
+  local admin_mode=off
+  if [ "$ADMIN" = "1" ]; then
+    admin_mode=on
+  elif [ -f "$LAUNCHD_DIR/$ADMIN_LABEL.plist" ]; then
+    admin_mode=keep
+  fi
+  install_plist "$ADMIN_LABEL" "$admin_mode" <<PLIST
 @@EMBED:admin.plist@@
 PLIST
-    if sudo launchctl print "system/$ADMIN_LABEL" > /dev/null 2>&1; then
-      say "admin page running at http://$LOOPBACK_IP:$ADMIN_LOCAL_PORT/"
-    else
-      say "admin page installed but switched off"
-    fi
+  if sudo launchctl print "system/$ADMIN_LABEL" > /dev/null 2>&1; then
+    say "admin page running at http://$LOOPBACK_IP:$ADMIN_LOCAL_PORT/"
+  else
+    say "admin page installed but switched off"
   fi
 }
 
@@ -793,20 +776,18 @@ BANNER
 BANNER
   fi
 
-  if [ "$MULTIUSER" = "1" ]; then
-    local admin_state
-    if [ "$ADMIN" = "1" ]; then
-      admin_state="  The admin page is running at ${BOLD}http://$LOOPBACK_IP:$ADMIN_LOCAL_PORT/${RESET} on this Mac."
-    else
-      admin_state="  The admin page is off. Switch it on with:
+  local admin_state
+  if [ "$ADMIN" = "1" ]; then
+    admin_state="  The admin page is running at ${BOLD}http://$LOOPBACK_IP:$ADMIN_LOCAL_PORT/${RESET} on this Mac."
+  else
+    admin_state="  The admin page is off, and the server does not serve it until some
+  Mac is given --admin. Switch this one on with:
 
     sudo launchctl enable system/$ADMIN_LABEL
-    sudo launchctl bootstrap system $LAUNCHD_DIR/$ADMIN_LABEL.plist
+    sudo launchctl bootstrap system $LAUNCHD_DIR/$ADMIN_LABEL.plist"
+  fi
 
-  then open ${BOLD}http://$LOOPBACK_IP:$ADMIN_LOCAL_PORT/${RESET} on this Mac."
-    fi
-
-    cat <<BANNER
+  cat <<BANNER
 
 ${BOLD}Adding other people${RESET}
 
@@ -815,7 +796,6 @@ $admin_state
   This page lists the shares and how much each is using, and the Add button creates
   one and gives you an invitation code to send.
 BANNER
-  fi
 
   printf '\n'
 }
