@@ -6,8 +6,6 @@ log:
   # DEBUG logs one line per TCP connection with the real client address.
   level: DEBUG
 
-accessLog: {}
-
 entryPoints:
   fez:
     address: ":8443"

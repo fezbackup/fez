@@ -495,8 +495,6 @@ log:
   # DEBUG logs one line per TCP connection with the real client address.
   level: DEBUG
 
-accessLog: {}
-
 entryPoints:
   fez:
     address: ":8443"
@@ -1666,7 +1664,7 @@ ${pendingRows}
 <h2>view logs</h2>
 <p class="muted">
 ${Object.keys(LOG_SOURCES).map((n) => `<a href="/logs/${n}${(n == "tls" ? "?tty=1" : "")}">${n}</a>`).join(' &middot; ')}
-<br>Add <code>?tty=true</code> when piping a log into a terminal.</p>
+</p>
 
 <h2>disable admin interface</h2>
 <p class="muted">To disable the local admin interface on <code>http://127.0.0.2:8080</code>:</p>
