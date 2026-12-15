@@ -7,7 +7,7 @@
 set -euo pipefail
 
 FEZ_VERSION="$(cat <<'VERSION'
-0.6.0
+0.7.0
 VERSION
 )"
 
@@ -49,7 +49,8 @@ SERVER_ONLY="0"
 LOCAL="0"
 UNINSTALL="0"
 ENROLL_CODE=""
-ENROLL_SNI=""
+SNI_PREFIX=""
+SNI_APPLIED=0
 EXPECTED_FINGERPRINT=""
 # Separate from the value: admin-ui bakes a default into the copy it serves.
 FINGERPRINT_GIVEN="0"
@@ -111,9 +112,9 @@ Options:
       --uninstall     Undo everything on this Mac: the tunnels, /etc/fez, the
                       loopback alias and the logs. Leaves the server and the
                       backups on it alone.
-      --enroll-sni    The hostname prefix that reaches the enrollment
-                      endpoint. Already built into the script the admin page
-                      serves; only needed with a copy from elsewhere.
+      --sni-prefix    The hostname prefix the server answers on at all.
+                      Already built into the script the admin page serves;
+                      only needed with a copy from elsewhere.
       --fingerprint   Require the server certificate to match this SHA-256
                       fingerprint rather than trusting whatever answers.
       --help          Show this message
@@ -152,7 +153,7 @@ parse_args() {
       --enroll) ENROLL_CODE="${2:-}"; shift 2 ;;
       --share) SHARE_NAME="${2:-}"; shift 2 ;;
       --tls-port) REMOTE_TLS_PORT="${2:-}"; shift 2 ;;
-      --enroll-sni) ENROLL_SNI="${2:-}"; shift 2 ;;
+      --sni-prefix) SNI_PREFIX="${2:-}"; shift 2 ;;
       --fingerprint) EXPECTED_FINGERPRINT="${2:-}"; FINGERPRINT_GIVEN="1"; shift 2 ;;
       --help) usage; exit 0 ;;
       -*) die "unknown option: $1 (try --help)" ;;
@@ -227,10 +228,7 @@ parse_args() {
     [ "${#ENROLL_CODE}" = "32" ] || die "that invitation code is ${#ENROLL_CODE} characters, it should be 32"
   fi
 
-  # Only clients given this prefix reach the enrollment endpoint at all.
-  if [ -n "$ENROLL_SNI" ]; then
-    PUBLIC_NAME="$ENROLL_SNI.$PUBLIC_NAME"
-  fi
+  apply_sni_prefix
 
   # The share name is also a Unix username on the server.
   case "$SHARE_NAME" in
@@ -479,12 +477,12 @@ fi
 chown 65534:65534 /etc/fez/server-key.pem
 chmod 400 /etc/fez/server-key.pem
 
-# Gates the enrollment endpoint; generated once so old installers keep working.
-if [ ! -s /etc/fez/enroll-sni ]; then
-  openssl rand -hex 8 > /etc/fez/enroll-sni
-  chmod 600 /etc/fez/enroll-sni
+# Gates every name the server answers on; without it nothing is reachable.
+if [ ! -s /etc/fez/sni-prefix ]; then
+  openssl rand -hex 8 > /etc/fez/sni-prefix
+  chmod 600 /etc/fez/sni-prefix
 fi
-ENROLL_SNI="$(cat /etc/fez/enroll-sni)"
+SNI_PREFIX="$(cat /etc/fez/sni-prefix)"
 
 echo "--- writing traefik configuration"
 mkdir -p /etc/fez/traefik-dynamic
@@ -494,7 +492,8 @@ global:
   sendAnonymousUsage: false
 
 log:
-  level: WARN
+  # DEBUG logs one line per TCP connection with the real client address.
+  level: DEBUG
 
 accessLog: {}
 
@@ -518,19 +517,37 @@ providers:
     directory: /tmp/dynamic
     watch: true
 TRAEFIK
-cat > /etc/fez/traefik-dynamic/base.yml <<'TRAEFIKBASE'
+cat <<'TRAEFIKBASE' | sed "s/__SNI_PREFIX__/$SNI_PREFIX/" > /etc/fez/traefik-dynamic/base.yml
 tcp:
   routers:
     samba:
       entryPoints: [fez]
-      rule: "HostSNI(`fez.internal`)"
+      rule: "HostSNI(`__SNI_PREFIX__.fez.internal`)"
       service: samba
+      # Own options, because default has to stay free of clientAuth.
+      tls:
+        options: clients
+    # Plaintext never reaches a handshake, so clientAuth cannot refuse it.
+    plaintext:
+      entryPoints: [fez]
+      rule: "HostSNI(`*`)"
+      service: blackhole
+    # Priority -1, so this is reached only after every named router misses.
+    unmatched:
+      entryPoints: [fez]
+      rule: "HostSNI(`*`)"
+      service: blackhole
       tls: {}
   services:
     samba:
       loadBalancer:
         servers:
           - address: "timemachine:4445"
+    # Refused on dial, so the caller is closed on without a byte in reply.
+    blackhole:
+      loadBalancer:
+        servers:
+          - address: "127.0.0.1:1"
 
 tls:
   # Required: without it traefik serves a self-signed cert no client has pinned.
@@ -541,8 +558,12 @@ tls:
         keyFile: /etc/fez/server-key.pem
   options:
     # Default advertises acme-tls/1, which is a traefik tell; we use no ACME.
-    # Unmatched SNI resolves here, so a client cert is needed for any reply.
+    # No clientAuth here: go sends every caFiles subject to anyone who asks,
+    # and unmatched SNI resolves to these options.
     default:
+      minVersion: VersionTLS12
+      alpnProtocols: [http/1.1]
+    clients:
       minVersion: VersionTLS12
       alpnProtocols: [http/1.1]
       clientAuth:
@@ -552,19 +573,19 @@ tls:
 TRAEFIKBASE
 if [ "${MULTIUSER:-0}" = "1" ]; then
   # Quoted heredoc so the backticks in the rules survive; sed splices the gate.
-  cat <<'TRAEFIKMU' | sed "s/__ENROLL_SNI__/$ENROLL_SNI/" > /etc/fez/traefik-dynamic/multiuser.yml
+  cat <<'TRAEFIKMU' | sed "s/__SNI_PREFIX__/$SNI_PREFIX/" > /etc/fez/traefik-dynamic/multiuser.yml
 tcp:
   routers:
     enroll:
       entryPoints: [fez]
-      rule: "HostSNI(`__ENROLL_SNI__.public.fez.internal`)"
+      rule: "HostSNI(`__SNI_PREFIX__.public.fez.internal`)"
       service: enroll
       # Own options: an enrolling mac has no trusted certificate yet.
       tls:
         options: enroll
     admin:
       entryPoints: [fez]
-      rule: "HostSNI(`admin.fez.internal`)"
+      rule: "HostSNI(`__SNI_PREFIX__.admin.fez.internal`)"
       service: admin
       tls:
         options: admins
@@ -974,7 +995,7 @@ const DATA_DIR = process.env.TM_DATA_DIR || '/tm';
 const INSTALLER = process.env.FEZ_INSTALLER || '/app/install.sh';
 const SERVER_CERT = process.env.FEZ_SERVER_CERT || path.join(CONF_DIR, 'server-cert.pem');
 const ENROLL_QUEUE = process.env.ENROLL_QUEUE || 'http://enroll-queue:8001';
-const ENROLL_SNI = process.env.ENROLL_SNI || '';
+const SNI_PREFIX = process.env.SNI_PREFIX || '';
 const ENROLL_FILE = process.env.ENROLL_FILE || path.join(CONF_DIR, 'enrollments.json');
 const ENROLL_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const DOCKER_LOGS = process.env.DOCKER_LOG_DIR || '/var/lib/docker/containers';
@@ -1304,6 +1325,20 @@ function containerIdFor(hostname) {
   return best;
 }
 
+// Terminal control, which a hostile log line could use to drive a viewer's tty.
+const TTY_SEQUENCES = new RegExp(
+  // A newline ends an unterminated string, so one bad line cannot eat the rest.
+  '\\x1b[\\]PX^_][^\\x07\\x1b\\n]{0,1024}(?:\\x07|\\x1b\\\\)?' // OSC, DCS, SOS, PM, APC
+  + '|\\x1b\\[[0-?]*[ -/]*[@-~]' // CSI
+  + '|\\x1b[ -/]*[0-~]', // every other escape: intermediates then a final byte
+  'g');
+// Tab and newline survive; CR goes, since overwriting a line can hide content.
+const TTY_CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+
+function ttySafe(text) {
+  return text.replace(TTY_SEQUENCES, '').replace(TTY_CONTROLS, '');
+}
+
 // Tail of the live log; a line that will not parse is printed as it is.
 function tailLog(id) {
   const fd = fs.openSync(path.join(DOCKER_LOGS, id, `${id}-json.log`), 'r');
@@ -1573,7 +1608,7 @@ async function renderHome(error) {
       ? `<p class="muted">Remember to revoke any old client certificates under <strong>allowed clients</strong>.</p>`
       : '';
     const pin = lastInvite.pin ? ` \\\n  --fingerprint ${escapeHtml(lastInvite.pin)}` : '';
-    const sni = ENROLL_SNI ? ` \\\n  --enroll-sni ${escapeHtml(ENROLL_SNI)}` : '';
+    const sni = SNI_PREFIX ? ` \\\n  --sni-prefix ${escapeHtml(SNI_PREFIX)}` : '';
     const body = lastInvite.code
       ? `<p><a href="/install.sh?invite=${escapeHtml(idOf(lastInvite.code))}" download>download
       ${who}'s install.sh</a> and send it over. The server address, the certificate
@@ -1630,7 +1665,8 @@ ${pendingRows}
 
 <h2>view logs</h2>
 <p class="muted">
-${Object.keys(LOG_SOURCES).map((n) => `<a href="/logs/${n}">${n}</a>`).join(' &middot; ')}</p>
+${Object.keys(LOG_SOURCES).map((n) => `<a href="/logs/${n}${(n == "tls" ? "?tty=1" : "")}">${n}</a>`).join(' &middot; ')}
+<br>Add <code>?tty=true</code> when piping a log into a terminal.</p>
 
 <h2>disable admin interface</h2>
 <p class="muted">To disable the local admin interface on <code>http://127.0.0.2:8080</code>:</p>
@@ -1673,7 +1709,7 @@ function bakeInstaller(body, code) {
   const values = {
     SSH_HOST: serverAddress(),
     EXPECTED_FINGERPRINT: serverFingerprint() || '',
-    ENROLL_SNI,
+    SNI_PREFIX,
     ENROLL_CODE: code || '',
   };
   for (const [name, value] of Object.entries(values)) {
@@ -1860,8 +1896,12 @@ const server = http.createServer(async (req, res) => {
       }
       const id = containerIdFor(LOG_SOURCES[name]);
       if (!id) return send(503, 'text/plain', `no running ${name} container found\n`);
+      // ?tty=true strips terminal control for anything piped straight to a shell.
+      const tty = url.searchParams.has('tty')
+        && !/^(0|false|no)$/i.test(url.searchParams.get('tty'));
       try {
-        return send(200, 'text/plain; charset=utf-8', tailLog(id) || '(the log is empty)\n');
+        const body = tailLog(id) || '(the log is empty)\n';
+        return send(200, 'text/plain; charset=utf-8', tty ? ttySafe(body) : body);
       } catch (err) {
         return send(503, 'text/plain', `could not read the ${name} log: ${err.message}\n`);
       }
@@ -2209,7 +2249,7 @@ if [ "${MULTIUSER:-0}" = "1" ]; then
     environment:
       - ENROLL_QUEUE=http://enroll-queue:8001
       - SERVER_ADDRESS=${HOST_ADDR}
-      - ENROLL_SNI=${ENROLL_SNI}
+      - SNI_PREFIX=${SNI_PREFIX}
     volumes:
       - /etc/fez/common.js:/app/common.js:ro
       - /etc/fez/admin-ui.js:/app/admin-ui.js:ro
@@ -2324,6 +2364,28 @@ fetch_share_password() {
 }
 
 # ------------------------------------------------------------ enrollment ----
+
+# Every name is gated by the server's prefix, so a client without it reaches
+# nothing and is never told which certificates the server would accept.
+apply_sni_prefix() {
+  [ "$SNI_APPLIED" = "0" ] || return 0
+  [ -n "$SNI_PREFIX" ] || return 0
+  SERVER_NAME="$SNI_PREFIX.$SERVER_NAME"
+  PUBLIC_NAME="$SNI_PREFIX.$PUBLIC_NAME"
+  ADMIN_NAME="$SNI_PREFIX.$ADMIN_NAME"
+  SNI_APPLIED=1
+}
+
+# Read back over ssh, since only the server knows it and it never changes.
+fetch_sni_prefix() {
+  local prefix
+  prefix="$(ssh_run "cat $REMOTE_CONF_DIR/sni-prefix")"
+  case "$prefix" in
+    ''|*[!0-9a-f]*) die "could not read the server name prefix back from the server" ;;
+  esac
+  SNI_PREFIX="$prefix"
+  apply_sni_prefix
+}
 
 # Swaps an invitation code for a place on the server.
 submit_enrollment() {
@@ -2977,6 +3039,7 @@ main() {
     [ "$(id -u)" = "0" ] || die "--local sets this machine up, so run it as root"
     upload_installer
     setup_server
+    SNI_PREFIX="$(cat "$REMOTE_CONF_DIR/sni-prefix" 2> /dev/null || true)"
     cat <<BANNER
 
 ${GREEN}${BOLD}Server set up at $SSH_HOST:$REMOTE_TLS_PORT.${RESET}
@@ -2984,7 +3047,7 @@ ${GREEN}${BOLD}Server set up at $SSH_HOST:$REMOTE_TLS_PORT.${RESET}
 The proxy needs at least one trusted client, so this is not finished yet.
 On each Mac:
 
-    ./install.sh $SSH_HOST --no-ssh
+    ./install.sh $SSH_HOST --no-ssh --sni-prefix $SNI_PREFIX
 
 then add the certificate it leaves on the Desktop and start the containers:
 
@@ -3064,6 +3127,7 @@ BANNER
   register_client_cert
   upload_installer
   setup_server
+  fetch_sni_prefix
   fetch_server_certificate
   install_launchd_jobs
 

@@ -20,7 +20,7 @@ const DATA_DIR = process.env.TM_DATA_DIR || '/tm';
 const INSTALLER = process.env.FEZ_INSTALLER || '/app/install.sh';
 const SERVER_CERT = process.env.FEZ_SERVER_CERT || path.join(CONF_DIR, 'server-cert.pem');
 const ENROLL_QUEUE = process.env.ENROLL_QUEUE || 'http://enroll-queue:8001';
-const ENROLL_SNI = process.env.ENROLL_SNI || '';
+const SNI_PREFIX = process.env.SNI_PREFIX || '';
 const ENROLL_FILE = process.env.ENROLL_FILE || path.join(CONF_DIR, 'enrollments.json');
 const ENROLL_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const DOCKER_LOGS = process.env.DOCKER_LOG_DIR || '/var/lib/docker/containers';
@@ -350,6 +350,20 @@ function containerIdFor(hostname) {
   return best;
 }
 
+// Terminal control, which a hostile log line could use to drive a viewer's tty.
+const TTY_SEQUENCES = new RegExp(
+  // A newline ends an unterminated string, so one bad line cannot eat the rest.
+  '\\x1b[\\]PX^_][^\\x07\\x1b\\n]{0,1024}(?:\\x07|\\x1b\\\\)?' // OSC, DCS, SOS, PM, APC
+  + '|\\x1b\\[[0-?]*[ -/]*[@-~]' // CSI
+  + '|\\x1b[ -/]*[0-~]', // every other escape: intermediates then a final byte
+  'g');
+// Tab and newline survive; CR goes, since overwriting a line can hide content.
+const TTY_CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+
+function ttySafe(text) {
+  return text.replace(TTY_SEQUENCES, '').replace(TTY_CONTROLS, '');
+}
+
 // Tail of the live log; a line that will not parse is printed as it is.
 function tailLog(id) {
   const fd = fs.openSync(path.join(DOCKER_LOGS, id, `${id}-json.log`), 'r');
@@ -619,7 +633,7 @@ async function renderHome(error) {
       ? `<p class="muted">Remember to revoke any old client certificates under <strong>allowed clients</strong>.</p>`
       : '';
     const pin = lastInvite.pin ? ` \\\n  --fingerprint ${escapeHtml(lastInvite.pin)}` : '';
-    const sni = ENROLL_SNI ? ` \\\n  --enroll-sni ${escapeHtml(ENROLL_SNI)}` : '';
+    const sni = SNI_PREFIX ? ` \\\n  --sni-prefix ${escapeHtml(SNI_PREFIX)}` : '';
     const body = lastInvite.code
       ? `<p><a href="/install.sh?invite=${escapeHtml(idOf(lastInvite.code))}" download>download
       ${who}'s install.sh</a> and send it over. The server address, the certificate
@@ -676,7 +690,8 @@ ${pendingRows}
 
 <h2>view logs</h2>
 <p class="muted">
-${Object.keys(LOG_SOURCES).map((n) => `<a href="/logs/${n}">${n}</a>`).join(' &middot; ')}</p>
+${Object.keys(LOG_SOURCES).map((n) => `<a href="/logs/${n}${(n == "tls" ? "?tty=1" : "")}">${n}</a>`).join(' &middot; ')}
+<br>Add <code>?tty=true</code> when piping a log into a terminal.</p>
 
 <h2>disable admin interface</h2>
 <p class="muted">To disable the local admin interface on <code>http://127.0.0.2:8080</code>:</p>
@@ -719,7 +734,7 @@ function bakeInstaller(body, code) {
   const values = {
     SSH_HOST: serverAddress(),
     EXPECTED_FINGERPRINT: serverFingerprint() || '',
-    ENROLL_SNI,
+    SNI_PREFIX,
     ENROLL_CODE: code || '',
   };
   for (const [name, value] of Object.entries(values)) {
@@ -906,8 +921,12 @@ const server = http.createServer(async (req, res) => {
       }
       const id = containerIdFor(LOG_SOURCES[name]);
       if (!id) return send(503, 'text/plain', `no running ${name} container found\n`);
+      // ?tty=true strips terminal control for anything piped straight to a shell.
+      const tty = url.searchParams.has('tty')
+        && !/^(0|false|no)$/i.test(url.searchParams.get('tty'));
       try {
-        return send(200, 'text/plain; charset=utf-8', tailLog(id) || '(the log is empty)\n');
+        const body = tailLog(id) || '(the log is empty)\n';
+        return send(200, 'text/plain; charset=utf-8', tty ? ttySafe(body) : body);
       } catch (err) {
         return send(503, 'text/plain', `could not read the ${name} log: ${err.message}\n`);
       }

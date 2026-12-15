@@ -78,7 +78,7 @@ Options:
       --uninstall     Undo everything on this Mac: the tunnels, /etc/fez, the
                       loopback alias and the logs. Leaves the server and the
                       backups on it alone.
-      --enroll-sni    The hostname prefix that reaches the enrollment endpoint.
+      --sni-prefix    The hostname prefix the server answers on at all.
       --fingerprint   Require the server certificate to match this SHA-256
                       fingerprint rather than trusting whatever answers.
       --help          Show this message

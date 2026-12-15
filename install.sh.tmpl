@@ -49,7 +49,8 @@ SERVER_ONLY="0"
 LOCAL="0"
 UNINSTALL="0"
 ENROLL_CODE=""
-ENROLL_SNI=""
+SNI_PREFIX=""
+SNI_APPLIED=0
 EXPECTED_FINGERPRINT=""
 # Separate from the value: admin-ui bakes a default into the copy it serves.
 FINGERPRINT_GIVEN="0"
@@ -111,9 +112,9 @@ Options:
       --uninstall     Undo everything on this Mac: the tunnels, /etc/fez, the
                       loopback alias and the logs. Leaves the server and the
                       backups on it alone.
-      --enroll-sni    The hostname prefix that reaches the enrollment
-                      endpoint. Already built into the script the admin page
-                      serves; only needed with a copy from elsewhere.
+      --sni-prefix    The hostname prefix the server answers on at all.
+                      Already built into the script the admin page serves;
+                      only needed with a copy from elsewhere.
       --fingerprint   Require the server certificate to match this SHA-256
                       fingerprint rather than trusting whatever answers.
       --help          Show this message
@@ -152,7 +153,7 @@ parse_args() {
       --enroll) ENROLL_CODE="${2:-}"; shift 2 ;;
       --share) SHARE_NAME="${2:-}"; shift 2 ;;
       --tls-port) REMOTE_TLS_PORT="${2:-}"; shift 2 ;;
-      --enroll-sni) ENROLL_SNI="${2:-}"; shift 2 ;;
+      --sni-prefix) SNI_PREFIX="${2:-}"; shift 2 ;;
       --fingerprint) EXPECTED_FINGERPRINT="${2:-}"; FINGERPRINT_GIVEN="1"; shift 2 ;;
       --help) usage; exit 0 ;;
       -*) die "unknown option: $1 (try --help)" ;;
@@ -227,10 +228,7 @@ parse_args() {
     [ "${#ENROLL_CODE}" = "32" ] || die "that invitation code is ${#ENROLL_CODE} characters, it should be 32"
   fi
 
-  # Only clients given this prefix reach the enrollment endpoint at all.
-  if [ -n "$ENROLL_SNI" ]; then
-    PUBLIC_NAME="$ENROLL_SNI.$PUBLIC_NAME"
-  fi
+  apply_sni_prefix
 
   # The share name is also a Unix username on the server.
   case "$SHARE_NAME" in
@@ -431,6 +429,28 @@ fetch_share_password() {
 }
 
 # ------------------------------------------------------------ enrollment ----
+
+# Every name is gated by the server's prefix, so a client without it reaches
+# nothing and is never told which certificates the server would accept.
+apply_sni_prefix() {
+  [ "$SNI_APPLIED" = "0" ] || return 0
+  [ -n "$SNI_PREFIX" ] || return 0
+  SERVER_NAME="$SNI_PREFIX.$SERVER_NAME"
+  PUBLIC_NAME="$SNI_PREFIX.$PUBLIC_NAME"
+  ADMIN_NAME="$SNI_PREFIX.$ADMIN_NAME"
+  SNI_APPLIED=1
+}
+
+# Read back over ssh, since only the server knows it and it never changes.
+fetch_sni_prefix() {
+  local prefix
+  prefix="$(ssh_run "cat $REMOTE_CONF_DIR/sni-prefix")"
+  case "$prefix" in
+    ''|*[!0-9a-f]*) die "could not read the server name prefix back from the server" ;;
+  esac
+  SNI_PREFIX="$prefix"
+  apply_sni_prefix
+}
 
 # Swaps an invitation code for a place on the server.
 submit_enrollment() {
@@ -968,6 +988,7 @@ main() {
     [ "$(id -u)" = "0" ] || die "--local sets this machine up, so run it as root"
     upload_installer
     setup_server
+    SNI_PREFIX="$(cat "$REMOTE_CONF_DIR/sni-prefix" 2> /dev/null || true)"
     cat <<BANNER
 
 ${GREEN}${BOLD}Server set up at $SSH_HOST:$REMOTE_TLS_PORT.${RESET}
@@ -975,7 +996,7 @@ ${GREEN}${BOLD}Server set up at $SSH_HOST:$REMOTE_TLS_PORT.${RESET}
 The proxy needs at least one trusted client, so this is not finished yet.
 On each Mac:
 
-    ./install.sh $SSH_HOST --no-ssh
+    ./install.sh $SSH_HOST --no-ssh --sni-prefix $SNI_PREFIX
 
 then add the certificate it leaves on the Desktop and start the containers:
 
@@ -1055,6 +1076,7 @@ BANNER
   register_client_cert
   upload_installer
   setup_server
+  fetch_sni_prefix
   fetch_server_certificate
   install_launchd_jobs
 

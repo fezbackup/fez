@@ -2,14 +2,14 @@ tcp:
   routers:
     enroll:
       entryPoints: [fez]
-      rule: "HostSNI(`__ENROLL_SNI__.public.fez.internal`)"
+      rule: "HostSNI(`__SNI_PREFIX__.public.fez.internal`)"
       service: enroll
       # Own options: an enrolling mac has no trusted certificate yet.
       tls:
         options: enroll
     admin:
       entryPoints: [fez]
-      rule: "HostSNI(`admin.fez.internal`)"
+      rule: "HostSNI(`__SNI_PREFIX__.admin.fez.internal`)"
       service: admin
       tls:
         options: admins

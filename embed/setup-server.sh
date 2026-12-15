@@ -74,24 +74,24 @@ fi
 chown 65534:65534 /etc/fez/server-key.pem
 chmod 400 /etc/fez/server-key.pem
 
-# Gates the enrollment endpoint; generated once so old installers keep working.
-if [ ! -s /etc/fez/enroll-sni ]; then
-  openssl rand -hex 8 > /etc/fez/enroll-sni
-  chmod 600 /etc/fez/enroll-sni
+# Gates every name the server answers on; without it nothing is reachable.
+if [ ! -s /etc/fez/sni-prefix ]; then
+  openssl rand -hex 8 > /etc/fez/sni-prefix
+  chmod 600 /etc/fez/sni-prefix
 fi
-ENROLL_SNI="$(cat /etc/fez/enroll-sni)"
+SNI_PREFIX="$(cat /etc/fez/sni-prefix)"
 
 echo "--- writing traefik configuration"
 mkdir -p /etc/fez/traefik-dynamic
 cat > /etc/fez/traefik.yml <<'TRAEFIK'
 @@EMBED:traefik.yml@@
 TRAEFIK
-cat > /etc/fez/traefik-dynamic/base.yml <<'TRAEFIKBASE'
+cat <<'TRAEFIKBASE' | sed "s/__SNI_PREFIX__/$SNI_PREFIX/" > /etc/fez/traefik-dynamic/base.yml
 @@EMBED:traefik-dynamic.yml@@
 TRAEFIKBASE
 if [ "${MULTIUSER:-0}" = "1" ]; then
   # Quoted heredoc so the backticks in the rules survive; sed splices the gate.
-  cat <<'TRAEFIKMU' | sed "s/__ENROLL_SNI__/$ENROLL_SNI/" > /etc/fez/traefik-dynamic/multiuser.yml
+  cat <<'TRAEFIKMU' | sed "s/__SNI_PREFIX__/$SNI_PREFIX/" > /etc/fez/traefik-dynamic/multiuser.yml
 @@EMBED:traefik-dynamic-multiuser.yml@@
 TRAEFIKMU
 else
