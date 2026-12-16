@@ -1,6 +1,6 @@
 # fez backup
 
-<img src="logo.svg" alt="logo.svg" width="50" align="left" vspace="14">
+<img src="images/logo.svg" alt="logo.svg" width="50" align="left" vspace="14">
 
 fez allows you to perform remote, encrypted Time Machine backups over the
 internet, securely. It requires just a Linux server with SSH that can run
@@ -84,22 +84,11 @@ based Linux, you must also install docker yourself first.
 
 ## How it works
 
-```
-Time Machine
-     |
-     v
-127.0.0.2:445            launchd socket, one ruby process per connection
-     |
-     |     (mutual TLS over the internet)
-     v
-your-server:443          fez, a Go binary. Requires your client certificate
-     |
-     v
-samba:4445               Samba, Docker internal network only
-     |
-     v
-    /tm                  your backups on the server's disk
-```
+<img src="images/architecture.svg" width="520"
+     alt="Time Machine sends SMB in the clear to a loopback socket on your mac. A ruby tunnel carries it over mutual TLS to a golang mTLS server on your VPS, which forwards SMB over a private docker network to samba, which writes encrypted sparsebundles to /tm.">
+
+Time Machine speaks plain SMB to a socket on your own machine. Everything that
+leaves the mac is inside the tunnel.
 
 The server answers three names on that one port. fez reads the name from the
 TLS hello and sends the connection to the correct place. A random prefix, made
