@@ -66,7 +66,7 @@ services:
       - ALL
     cap_add:
       - CHOWN # make new share dirs the correct uid
-      - DAC_READ_SEARCH # du across the 0700 dirs root does not own
+      - DAC_READ_SEARCH # traverse the 0700 dirs root does not own
     security_opt:
       - no-new-privileges:true
     environment:
