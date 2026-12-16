@@ -28,7 +28,7 @@
     <string>/bin/bash</string>
     <string>-c</string>
     <!-- after reading the key, ruby is run as the nobody user, in a seatbelt sandbox -->
-    <string>exec 4&lt; &lt;(/bin/cat /etc/fez/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f /etc/fez/tunnel.sb /usr/bin/ruby --disable-gems /etc/fez/tunnel.rb ADMIN"</string>
+    <string>exec 4&lt; &lt;(/bin/cat /etc/fez/client-key.pem) 5&lt; &lt;(/bin/cat /etc/fez/config); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f /etc/fez/tunnel.sb /usr/bin/ruby --disable-gems /etc/fez/tunnel.rb ADMIN"</string>
   </array>
   <key>StandardErrorPath</key>
   <string>$LOG_FILE</string>

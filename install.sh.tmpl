@@ -612,7 +612,8 @@ SANDBOX
 @@EMBED:config@@
 CONFIG
   sudo chown root:wheel "$CONF_DIR/config"
-  sudo chmod 644 "$CONF_DIR/config"
+  # Root only: it reaches the relay on a pipe, never by being opened as nobody.
+  sudo chmod 600 "$CONF_DIR/config"
 
   # Quoted heredoc: the script is full of $stdin and #{} that must survive.
   sudo tee "$CONF_DIR/tunnel.rb" > /dev/null <<'TUNNELRB'

@@ -2892,7 +2892,8 @@ SMB=$SERVER_NAME
 ADMIN=$ADMIN_NAME
 CONFIG
   sudo chown root:wheel "$CONF_DIR/config"
-  sudo chmod 644 "$CONF_DIR/config"
+  # Root only: it reaches the relay on a pipe, never by being opened as nobody.
+  sudo chmod 600 "$CONF_DIR/config"
 
   # Quoted heredoc: the script is full of $stdin and #{} that must survive.
   sudo tee "$CONF_DIR/tunnel.rb" > /dev/null <<'TUNNELRB'
@@ -2907,9 +2908,9 @@ CONFIG
 require 'openssl'
 require 'socket'
 
-# Not in the arg list where ps shows it, nor ENV where a stale value could stand in.
+# On fd 5, opened by root, so the file stays root only and ps never sees it.
 config = {}
-File.readlines('/etc/fez/config').each { |l| k, v = l.split('=', 2); config[k.strip] = v.strip if v }
+IO.new(5).readlines.each { |l| k, v = l.split('=', 2); config[k.strip] = v.strip if v }
 
 CONF = '/etc/fez'
 HOST, PORT, SNI = config['HOST'], config['PORT'], config[ARGV[0].to_s]
@@ -3024,7 +3025,7 @@ PLIST
   <array>
     <string>/bin/bash</string>
     <string>-c</string>
-    <string>exec 4&lt; &lt;(/bin/cat /etc/fez/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f /etc/fez/tunnel.sb /usr/bin/ruby --disable-gems /etc/fez/tunnel.rb SMB"</string>
+    <string>exec 4&lt; &lt;(/bin/cat /etc/fez/client-key.pem) 5&lt; &lt;(/bin/cat /etc/fez/config); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f /etc/fez/tunnel.sb /usr/bin/ruby --disable-gems /etc/fez/tunnel.rb SMB"</string>
   </array>
   <key>StandardErrorPath</key>
   <string>$LOG_FILE</string>
@@ -3072,7 +3073,7 @@ PLIST
     <string>/bin/bash</string>
     <string>-c</string>
     <!-- after reading the key, ruby is run as the nobody user, in a seatbelt sandbox -->
-    <string>exec 4&lt; &lt;(/bin/cat /etc/fez/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f /etc/fez/tunnel.sb /usr/bin/ruby --disable-gems /etc/fez/tunnel.rb ADMIN"</string>
+    <string>exec 4&lt; &lt;(/bin/cat /etc/fez/client-key.pem) 5&lt; &lt;(/bin/cat /etc/fez/config); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f /etc/fez/tunnel.sb /usr/bin/ruby --disable-gems /etc/fez/tunnel.rb ADMIN"</string>
   </array>
   <key>StandardErrorPath</key>
   <string>$LOG_FILE</string>

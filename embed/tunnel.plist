@@ -27,7 +27,7 @@
   <array>
     <string>/bin/bash</string>
     <string>-c</string>
-    <string>exec 4&lt; &lt;(/bin/cat /etc/fez/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f /etc/fez/tunnel.sb /usr/bin/ruby --disable-gems /etc/fez/tunnel.rb SMB"</string>
+    <string>exec 4&lt; &lt;(/bin/cat /etc/fez/client-key.pem) 5&lt; &lt;(/bin/cat /etc/fez/config); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f /etc/fez/tunnel.sb /usr/bin/ruby --disable-gems /etc/fez/tunnel.rb SMB"</string>
   </array>
   <key>StandardErrorPath</key>
   <string>$LOG_FILE</string>

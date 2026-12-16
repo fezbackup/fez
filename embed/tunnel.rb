@@ -9,9 +9,9 @@
 require 'openssl'
 require 'socket'
 
-# Not in the arg list where ps shows it, nor ENV where a stale value could stand in.
+# On fd 5, opened by root, so the file stays root only and ps never sees it.
 config = {}
-File.readlines('/etc/fez/config').each { |l| k, v = l.split('=', 2); config[k.strip] = v.strip if v }
+IO.new(5).readlines.each { |l| k, v = l.split('=', 2); config[k.strip] = v.strip if v }
 
 CONF = '/etc/fez'
 HOST, PORT, SNI = config['HOST'], config['PORT'], config[ARGV[0].to_s]
