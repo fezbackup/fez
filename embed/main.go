@@ -93,9 +93,6 @@ func (b *bundle) current() map[string]bool {
 	return certs
 }
 
-func (b *bundle) has(fp string) bool { return b.current()[fp] }
-func (b *bundle) size() int          { return len(b.current()) }
-
 func fingerprint(der []byte) string {
 	sum := sha256.Sum256(der)
 	return hex.EncodeToString(sum[:])
@@ -116,14 +113,27 @@ func routeFor(sni string) route {
 	return routeNone
 }
 
-// Only the certificates in this bundle are accepted, by exact match.
-func pinnedTo(b *bundle) func([][]byte, [][]*x509.Certificate) error {
+// Only these certificates are accepted, by exact match, and only while inside
+// their own validity window: the bundle is a pin, not a reason to ignore dates.
+func pinnedTo(certs map[string]bool) func([][]byte, [][]*x509.Certificate) error {
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		if len(rawCerts) == 0 {
 			return errors.New("no certificate presented")
 		}
-		if !b.has(fingerprint(rawCerts[0])) {
-			return fmt.Errorf("untrusted certificate %s", fingerprint(rawCerts[0])[:16])
+		fp := fingerprint(rawCerts[0])
+		if !certs[fp] {
+			return fmt.Errorf("untrusted certificate %.16s", fp)
+		}
+		leaf, err := x509.ParseCertificate(rawCerts[0])
+		if err != nil {
+			return fmt.Errorf("unparseable certificate %.16s", fp)
+		}
+		now := time.Now()
+		if now.Before(leaf.NotBefore) {
+			return fmt.Errorf("certificate %.16s is not valid until %s", fp, leaf.NotBefore.UTC())
+		}
+		if now.After(leaf.NotAfter) {
+			return fmt.Errorf("certificate %.16s expired on %s", fp, leaf.NotAfter.UTC())
 		}
 		return nil
 	}
@@ -203,15 +213,16 @@ func main() {
 		switch routeFor(hello.ServerName) {
 		case routeSMB:
 			c.ClientAuth = tls.RequireAnyClientCert
-			c.VerifyPeerCertificate = pinnedTo(clients)
+			c.VerifyPeerCertificate = pinnedTo(clients.current())
 			return c, nil
 		case routeAdmin:
 			// No administrator enrolled means the pages are not served at all.
-			if admins.size() == 0 {
+			trusted := admins.current()
+			if len(trusted) == 0 {
 				return nil, errors.New("no administrator is enrolled")
 			}
 			c.ClientAuth = tls.RequireAnyClientCert
-			c.VerifyPeerCertificate = pinnedTo(admins)
+			c.VerifyPeerCertificate = pinnedTo(trusted)
 			return c, nil
 		case routeEnroll:
 			c.ClientAuth = tls.NoClientCert

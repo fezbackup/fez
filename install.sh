@@ -575,9 +575,6 @@ func (b *bundle) current() map[string]bool {
 	return certs
 }
 
-func (b *bundle) has(fp string) bool { return b.current()[fp] }
-func (b *bundle) size() int          { return len(b.current()) }
-
 func fingerprint(der []byte) string {
 	sum := sha256.Sum256(der)
 	return hex.EncodeToString(sum[:])
@@ -598,14 +595,27 @@ func routeFor(sni string) route {
 	return routeNone
 }
 
-// Only the certificates in this bundle are accepted, by exact match.
-func pinnedTo(b *bundle) func([][]byte, [][]*x509.Certificate) error {
+// Only these certificates are accepted, by exact match, and only while inside
+// their own validity window: the bundle is a pin, not a reason to ignore dates.
+func pinnedTo(certs map[string]bool) func([][]byte, [][]*x509.Certificate) error {
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		if len(rawCerts) == 0 {
 			return errors.New("no certificate presented")
 		}
-		if !b.has(fingerprint(rawCerts[0])) {
-			return fmt.Errorf("untrusted certificate %s", fingerprint(rawCerts[0])[:16])
+		fp := fingerprint(rawCerts[0])
+		if !certs[fp] {
+			return fmt.Errorf("untrusted certificate %.16s", fp)
+		}
+		leaf, err := x509.ParseCertificate(rawCerts[0])
+		if err != nil {
+			return fmt.Errorf("unparseable certificate %.16s", fp)
+		}
+		now := time.Now()
+		if now.Before(leaf.NotBefore) {
+			return fmt.Errorf("certificate %.16s is not valid until %s", fp, leaf.NotBefore.UTC())
+		}
+		if now.After(leaf.NotAfter) {
+			return fmt.Errorf("certificate %.16s expired on %s", fp, leaf.NotAfter.UTC())
 		}
 		return nil
 	}
@@ -685,15 +695,16 @@ func main() {
 		switch routeFor(hello.ServerName) {
 		case routeSMB:
 			c.ClientAuth = tls.RequireAnyClientCert
-			c.VerifyPeerCertificate = pinnedTo(clients)
+			c.VerifyPeerCertificate = pinnedTo(clients.current())
 			return c, nil
 		case routeAdmin:
 			// No administrator enrolled means the pages are not served at all.
-			if admins.size() == 0 {
+			trusted := admins.current()
+			if len(trusted) == 0 {
 				return nil, errors.New("no administrator is enrolled")
 			}
 			c.ClientAuth = tls.RequireAnyClientCert
-			c.VerifyPeerCertificate = pinnedTo(admins)
+			c.VerifyPeerCertificate = pinnedTo(trusted)
 			return c, nil
 		case routeEnroll:
 			c.ClientAuth = tls.NoClientCert
@@ -775,6 +786,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -876,8 +888,8 @@ func stream(client string, at time.Time, status, up, down int64, src string) {
 
 // Address without the port, leaving bracketed IPv6 literals readable.
 func host(addr string) string {
-	if i := strings.LastIndexByte(addr, ':'); i > 0 {
-		return strings.Trim(addr[:i], "[]")
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		return h
 	}
 	return addr
 }
@@ -1125,6 +1137,7 @@ var (
 	hostPattern  = regexp.MustCompile(`^[A-Za-z0-9.:\[\]-]+$`)
 	loopbackHost = regexp.MustCompile(`^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\]|::1)$`)
 	annotation   = regexp.MustCompile(`^#fez\s+(.*)$`)
+	containerID  = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 	// Guards the bundle, the invitation file and the banner below.
 	adminMu   sync.Mutex
@@ -1176,24 +1189,25 @@ func readShares() []share {
 		if err != nil {
 			continue
 		}
-		field := func(name string) string {
-			m := regexp.MustCompile(`(?m)^` + name + `=(.*)$`).FindSubmatch(body)
-			if m == nil {
-				return ""
+		field := map[string]string{}
+		for _, line := range strings.Split(string(body), "\n") {
+			key, value, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
 			}
 			// The installer single-quotes the quota, which is not part of it.
-			return strings.Trim(strings.TrimSpace(string(m[1])), "'")
+			field[key] = strings.Trim(strings.TrimSpace(value), "'")
 		}
-		name := field("SHARE_NAME")
+		name := field["SHARE_NAME"]
 		if name == "" {
 			name = strings.TrimSuffix(e.Name(), ".conf")
 		}
 		out = append(out, share{
 			Name:     name,
-			User:     field("TM_USERNAME"),
-			UID:      field("TM_UID"),
-			Quota:    field("VOLUME_SIZE_LIMIT"),
-			Password: field("PASSWORD"), // kept so a replacement can hand it back
+			User:     field["TM_USERNAME"],
+			UID:      field["TM_UID"],
+			Quota:    field["VOLUME_SIZE_LIMIT"],
+			Password: field["PASSWORD"], // kept so a replacement can hand it back
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -1220,24 +1234,24 @@ func nextUID(shares []share) int {
 }
 
 // du is cheap enough here and avoids walking the tree in this process.
-func diskUsage(name string) int64 {
+func diskUsage(name string) (int64, bool) {
 	out, err := exec.Command("du", "-sk", filepath.Join(dataDir, name)).Output()
 	if err != nil {
-		return -1
+		return 0, false
 	}
 	fields := strings.Fields(string(out))
 	if len(fields) == 0 {
-		return -1
+		return 0, false
 	}
 	kb, err := strconv.ParseInt(fields[0], 10, 64)
 	if err != nil {
-		return -1
+		return 0, false
 	}
-	return kb
+	return kb, true
 }
 
-func humanSize(kb int64) string {
-	if kb < 0 {
+func humanSize(kb int64, ok bool) string {
+	if !ok {
 		return "unknown"
 	}
 	for _, u := range []struct {
@@ -1354,7 +1368,7 @@ func readEnrollments() []invitation {
 	if err := json.Unmarshal(raw, &list); err != nil {
 		return nil
 	}
-	out := list[:0]
+	var out []invitation
 	for _, e := range list {
 		if e.Hash != "" {
 			out = append(out, e)
@@ -1644,10 +1658,9 @@ func containerIDFor(hostname string) string {
 		return ""
 	}
 	best, newest := "", time.Time{}
-	idPattern := regexp.MustCompile(`^[0-9a-f]{64}$`)
 	for _, e := range entries {
 		id := e.Name()
-		if !idPattern.MatchString(id) {
+		if !containerID.MatchString(id) {
 			continue
 		}
 		host, err := os.ReadFile(filepath.Join(dockerLogs, id, "hostname"))
@@ -1748,24 +1761,29 @@ func serverAddress() string {
 // Fills in the installer's own defaults, so the copy we hand out needs no
 // arguments. Defaults only: a flag on the command line still wins.
 func bakeInstaller(body []byte, code string) []byte {
-	text := string(body)
-	for _, pair := range []struct{ name, value string }{
-		{"SSH_HOST", serverAddress()},
-		{"EXPECTED_FINGERPRINT", serverFingerprint()},
-		{"SNI_PREFIX", sniPrefix},
-		{"ENROLL_CODE", code},
-	} {
-		if pair.value == "" {
-			continue
-		}
-		line := regexp.MustCompile(`(?m)^` + pair.name + `=""$`)
-		if !line.MatchString(text) {
-			logf("warning: no %s line to bake in %s", pair.name, installer)
-			continue
-		}
-		text = line.ReplaceAllLiteralString(text, pair.name+`="`+pair.value+`"`)
+	want := map[string]string{
+		"SSH_HOST":             serverAddress(),
+		"EXPECTED_FINGERPRINT": serverFingerprint(),
+		"SNI_PREFIX":           sniPrefix,
+		"ENROLL_CODE":          code,
 	}
-	return []byte(text)
+	lines := strings.Split(string(body), "\n")
+	for i, line := range lines {
+		name, rest, ok := strings.Cut(line, "=")
+		if !ok || rest != `""` {
+			continue
+		}
+		if value := want[name]; value != "" {
+			lines[i] = name + `="` + value + `"`
+			delete(want, name)
+		}
+	}
+	for name, value := range want {
+		if value != "" {
+			logf("warning: no %s line to bake in %s", name, installer)
+		}
+	}
+	return []byte(strings.Join(lines, "\n"))
 }
 
 // ------------------------------------------------------------------- ui -----
@@ -1991,17 +2009,27 @@ func originAllowed(r *http.Request) bool {
 	return loopbackHost.MatchString(u.Hostname())
 }
 
-// Each returns the message to show, or "" when it worked.
-func handlePost(path string, form url.Values) error {
-	switch path {
-	case "/revoke":
+// One table, so a route cannot be reachable without a handler or the reverse.
+var posts = map[string]func(url.Values) error{
+	"/revoke":   postRevoke,
+	"/cancel":   postCancel,
+	"/password": postPassword,
+	"/invite":   postInvite,
+	"/users":    postUsers,
+}
+
+func postRevoke(form url.Values) error {
+	{
 		fp := strings.TrimSpace(form.Get("fingerprint"))
 		if !hashPattern.MatchString(fp) {
 			return fmt.Errorf("that is not a fingerprint")
 		}
 		return revokeCertificate(fp)
+	}
+}
 
-	case "/cancel":
+func postCancel(form url.Values) error {
+	{
 		hash := strings.TrimSpace(form.Get("hash"))
 		if !hashPattern.MatchString(hash) {
 			return fmt.Errorf("that is not an invitation")
@@ -2023,9 +2051,12 @@ func handlePost(path string, form url.Values) error {
 		}
 		logf("cancelled invitation for %s", who)
 		return nil
+	}
+}
 
-	// Reads a share password back out, for when someone has lost theirs.
-	case "/password":
+// Reads a share password back out, for when someone has lost theirs.
+func postPassword(form url.Values) error {
+	{
 		name := strings.TrimSpace(form.Get("name"))
 		if !userPattern.MatchString(name) {
 			return fmt.Errorf("that is not a share name")
@@ -2039,8 +2070,11 @@ func handlePost(path string, form url.Values) error {
 		}
 		announce(name, s.Password, "", 0, "password")
 		return nil
+	}
+}
 
-	case "/invite":
+func postInvite(form url.Values) error {
+	{
 		name := strings.TrimSpace(form.Get("name"))
 		if !userPattern.MatchString(name) {
 			return fmt.Errorf("that is not a share name")
@@ -2053,8 +2087,11 @@ func handlePost(path string, form url.Values) error {
 			return fmt.Errorf("no PASSWORD= in %s.conf, so there is nothing to send", name)
 		}
 		return issueInvite(name, s.Password, true)
+	}
+}
 
-	case "/users":
+func postUsers(form url.Values) error {
+	{
 		name := strings.TrimSpace(form.Get("name"))
 		quota := strings.TrimSpace(form.Get("quota"))
 		if !userPattern.MatchString(name) {
@@ -2074,15 +2111,6 @@ func handlePost(path string, form url.Values) error {
 		announce(name, s.Password, "", 0, "new")
 		return nil
 	}
-	return nil
-}
-
-func isPost(path string) bool {
-	switch path {
-	case "/revoke", "/cancel", "/password", "/invite", "/users":
-		return true
-	}
-	return false
 }
 
 func adminHandler(w http.ResponseWriter, r *http.Request) {
@@ -2180,13 +2208,13 @@ func adminHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		send(http.StatusOK, "text/plain; charset=utf-8", body)
 
-	case r.Method == http.MethodPost && isPost(r.URL.Path):
+	case r.Method == http.MethodPost && posts[r.URL.Path] != nil:
 		r.Body = http.MaxBytesReader(w, r.Body, maxForm)
 		if err := r.ParseForm(); err != nil {
 			send(http.StatusBadRequest, "text/plain", "could not read the form\n")
 			return
 		}
-		if err := handlePost(r.URL.Path, r.PostForm); err != nil {
+		if err := posts[r.URL.Path](r.PostForm); err != nil {
 			send(http.StatusBadRequest, "text/html; charset=utf-8", renderHome(err.Error()))
 			return
 		}
