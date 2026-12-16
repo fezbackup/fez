@@ -84,8 +84,10 @@ based Linux, you must also install docker yourself first.
 
 ## How it works
 
-<img src="images/architecture.svg" width="520"
-     alt="Time Machine sends SMB in the clear to a loopback socket on your mac. A ruby tunnel carries it over mutual TLS to a golang mTLS server on your VPS, which forwards SMB over a private docker network to samba, which writes encrypted sparsebundles to /tm.">
+<p align="center">
+  <img src="images/architecture.svg" width="520"
+       alt="Time Machine sends SMB in the clear to a loopback socket on your mac. A ruby tunnel carries it over mutual TLS to a golang mTLS server on your VPS, which forwards SMB over a private docker network to samba, which writes encrypted sparsebundles to /tm.">
+</p>
 
 Time Machine speaks plain SMB to a socket on your own machine. Everything that
 leaves the mac is inside the tunnel.
