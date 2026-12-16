@@ -41,7 +41,7 @@ services:
   fez:
     image: fez-server:local
     # Built here from the sources setup put in ./build, with alpine's own go.
-    # The final stage keeps alpine because the admin pages shell out to du.
+    # The result is static, so the stage it runs in can be empty.
     build:
       context: ./build
       dockerfile_inline: |
@@ -52,15 +52,15 @@ services:
         RUN cd /src \
          && sed -i "s/^go .*/go $(go env GOVERSION | cut -c3- | cut -d. -f1,2)/" go.mod \
          && GOTOOLCHAIN=local CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /fez .
-        FROM alpine:3
-        COPY --from=build /fez /usr/local/bin/fez
+        FROM scratch
+        COPY --from=build /fez /fez
     container_name: fez
     hostname: fez
     restart: always
     logging: *fez-logging
     depends_on:
       - samba
-    command: ["/usr/local/bin/fez"]
+    command: ["/fez"]
     read_only: true
     cap_drop:
       - ALL

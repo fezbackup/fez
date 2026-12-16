@@ -11,10 +11,10 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -25,11 +25,14 @@ import (
 	"time"
 )
 
+var errUsageSlow = fmt.Errorf("gave up walking the share")
+
 const (
-	enrollTTL  = 14 * 24 * time.Hour
-	logTail    = 1024 * 1024
-	maxForm    = 8192
-	adminLabel = "com.fezbackup.admin" // matches ADMIN_LABEL in install.sh
+	usageTimeout = 20 * time.Second
+	enrollTTL    = 14 * 24 * time.Hour
+	logTail      = 1024 * 1024
+	maxForm      = 8192
+	adminLabel   = "com.fezbackup.admin" // matches ADMIN_LABEL in install.sh
 )
 
 var (
@@ -145,21 +148,51 @@ func nextUID(shares []share) int {
 	return uid
 }
 
-// du is cheap enough here and avoids walking the tree in this process.
+// du -sk, in process: allocated blocks rather than apparent size, each hard
+// linked file counted once, symlinks never followed. Bounded, because a share
+// is millions of files and the page must not wait on a sick filesystem.
 func diskUsage(name string) (int64, bool) {
-	out, err := exec.Command("du", "-sk", filepath.Join(dataDir, name)).Output()
+	root := filepath.Join(dataDir, name)
+	if _, err := os.Lstat(root); err != nil {
+		return 0, false
+	}
+	deadline := time.Now().Add(usageTimeout)
+	seen := map[[2]uint64]bool{}
+	var blocks int64
+	var checked int
+
+	err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // an unreadable corner is skipped, as du does
+		}
+		// Checking the clock per entry would dominate; every few thousand is plenty.
+		if checked++; checked%4096 == 0 && time.Now().After(deadline) {
+			return errUsageSlow
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return nil
+		}
+		// A hard linked file holds its blocks once, however many names it has.
+		if !d.IsDir() && uint64(st.Nlink) > 1 {
+			key := [2]uint64{uint64(st.Dev), uint64(st.Ino)}
+			if seen[key] {
+				return nil
+			}
+			seen[key] = true
+		}
+		blocks += int64(st.Blocks)
+		return nil
+	})
 	if err != nil {
+		logf("usage of %s: %v", root, err)
 		return 0, false
 	}
-	fields := strings.Fields(string(out))
-	if len(fields) == 0 {
-		return 0, false
-	}
-	kb, err := strconv.ParseInt(fields[0], 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return kb, true
+	return blocks / 2, true // 512 byte blocks to KiB, as du -sk reports
 }
 
 func humanSize(kb int64, ok bool) string {
