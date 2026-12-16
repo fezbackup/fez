@@ -141,7 +141,12 @@ chmod 600 /etc/fez/signals/samba
 
 echo "--- writing docker-compose.yml"
 
-cat > /etc/fez/docker-compose.yml <<COMPOSE
+# Quoted heredoc, so the dockerfile's own $ and \ survive; sed fills the gaps.
+cat <<'COMPOSE' | sed \
+  -e "s|__HOST_ADDR__|$HOST_ADDR|g" \
+  -e "s|__SNI_PREFIX__|$SNI_PREFIX|g" \
+  -e "s|__TLS_PORT__|$TLS_PORT|g" \
+  > /etc/fez/docker-compose.yml
 @@EMBED:docker-compose.yml@@
 COMPOSE
 

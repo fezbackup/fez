@@ -468,7 +468,7 @@ cat > /etc/fez/build/go.mod <<'GOMOD'
 module fez
 
 // Rewritten at image build time to whichever go alpine shipped.
-go 1.26
+go 1.27
 
 godebug (
 	// Disable silly multipath TCP default on linux.
@@ -2452,7 +2452,12 @@ chmod 600 /etc/fez/signals/samba
 
 echo "--- writing docker-compose.yml"
 
-cat > /etc/fez/docker-compose.yml <<COMPOSE
+# Quoted heredoc, so the dockerfile's own $ and \ survive; sed fills the gaps.
+cat <<'COMPOSE' | sed \
+  -e "s|__HOST_ADDR__|$HOST_ADDR|g" \
+  -e "s|__SNI_PREFIX__|$SNI_PREFIX|g" \
+  -e "s|__TLS_PORT__|$TLS_PORT|g" \
+  > /etc/fez/docker-compose.yml
 x-logging: &fez-logging
   driver: json-file
   options:
@@ -2504,8 +2509,8 @@ services:
         RUN apk add --no-cache go
         COPY go.mod *.go /src/
         # Update go.mod so toolset always matches the alpine version.
-        RUN cd /src \\
-         && sed -i "s/^go .*/go \$(go env GOVERSION | cut -c3- | cut -d. -f1,2)/" go.mod \\
+        RUN cd /src \
+         && sed -i "s/^go .*/go $(go env GOVERSION | cut -c3- | cut -d. -f1,2)/" go.mod \
          && GOTOOLCHAIN=local CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /fez .
         FROM alpine:3
         COPY --from=build /fez /usr/local/bin/fez
@@ -2525,10 +2530,10 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
-      - SERVER_ADDRESS=${HOST_ADDR}
-      - SNI_PREFIX=${SNI_PREFIX}
+      - SERVER_ADDRESS=__HOST_ADDR__
+      - SNI_PREFIX=__SNI_PREFIX__
     ports:
-      - "${TLS_PORT}:8443"
+      - "__TLS_PORT__:8443"
     volumes:
       - /etc/fez/install.sh:/app/install.sh:ro
       - /etc/fez/sni-prefix:/etc/fez/sni-prefix:ro

@@ -49,8 +49,8 @@ services:
         RUN apk add --no-cache go
         COPY go.mod *.go /src/
         # Update go.mod so toolset always matches the alpine version.
-        RUN cd /src \\
-         && sed -i "s/^go .*/go \$(go env GOVERSION | cut -c3- | cut -d. -f1,2)/" go.mod \\
+        RUN cd /src \
+         && sed -i "s/^go .*/go $(go env GOVERSION | cut -c3- | cut -d. -f1,2)/" go.mod \
          && GOTOOLCHAIN=local CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /fez .
         FROM alpine:3
         COPY --from=build /fez /usr/local/bin/fez
@@ -70,10 +70,10 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
-      - SERVER_ADDRESS=${HOST_ADDR}
-      - SNI_PREFIX=${SNI_PREFIX}
+      - SERVER_ADDRESS=__HOST_ADDR__
+      - SNI_PREFIX=__SNI_PREFIX__
     ports:
-      - "${TLS_PORT}:8443"
+      - "__TLS_PORT__:8443"
     volumes:
       - /etc/fez/install.sh:/app/install.sh:ro
       - /etc/fez/sni-prefix:/etc/fez/sni-prefix:ro
