@@ -89,13 +89,11 @@ based Linux, you must also install docker yourself first.
        alt="Time Machine sends SMB in the clear to a loopback socket on your mac. A ruby tunnel carries it over mutual TLS to a golang mTLS server on your VPS, which forwards SMB over a private docker network to samba, which writes encrypted sparsebundles to /tm.">
 </p>
 
-Time Machine speaks plain SMB to a socket on your own machine. Everything that
-leaves the mac is inside the tunnel.
+Time Machine speaks plain SMB to a loopback socket, which is then tunneled
+using a ruby script to the fez Golang mTLS server.
 
-The server answers three names on that one port. fez reads the name from the
-TLS hello and sends the connection to the correct place. A random prefix, made
-once at install time, gates all three. The server refuses every other name
-before it sends its own certificate.
+Depending on the SNI (hostname) in the connection, the Go server performs
+client authentication and routes it to the right handler.
 
 ```
 your-server:443                fez (one static Go binary, scratch image)
@@ -105,8 +103,9 @@ your-server:443                fez (one static Go binary, scratch image)
      +-- <PREFIX>.public.fez.internal no certificate           -> enrollment
 ```
 
-The admin page and the enrollment endpoint are part of the fez binary. There is
-no separate container for them.
+The `<PREFIX>` is a random hex code generated at server-install time that just
+exists to hide the endpoints from random drive-by internet traffic. It is not a
+real security boundary.
 
 ## Keeping it updated
 
@@ -116,11 +115,12 @@ To update all images on the server:
 cd /etc/fez && docker compose build --pull && docker compose up -d
 ```
 
-Both images are built on the server, so `docker compose pull` does nothing.
+The golang code is built during the install; the only docker image used
+is `alpine:3`.
 
-Re-running the installer against the same server is also safe. It keeps your
-existing keys and certificates, rewrites the configuration and restarts the
-containers, leaving your Time Machine setup alone:
+Re-running the installer against the same server is safe. The installer keeps
+your existing keys and certificates, rewrites the configuration and rebuilds/restarts
+the containers, leaving your Time Machine setup alone:
 
 ```
 /tmp/install_fez.sh 1.2.3.4
