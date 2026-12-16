@@ -287,16 +287,7 @@ generate_client_identity() {
     return 0
   fi
 
-  # Self-signed: the server trusts this one cert, no CA to manage. CA:TRUE with
-  # keyCertSign, because OpenSSL will not take it as its own issuer otherwise
-  # and RFC 5280 requires the two together.
-  #
-  # The subject must be unique. OpenSSL indexes its trust store by subject, so
-  # a bundle of certs all called CN=localhost only ever authenticates one of
-  # them.
-  #
-  # A config file, not -addext: the LibreSSL on Monterey and earlier has no
-  # -addext. x509_extensions works everywhere.
+  # Self-signed: the server trusts this one cert.
   cat > "$WORK_DIR/client.cnf" <<CLIENTCNF
 [req]
 distinguished_name = dn
@@ -573,8 +564,8 @@ fetch_server_certificate() {
 # ----------------------------------------------------------- the tunnel -----
 
 # Drops a plist in place and reloads it. Reads the plist on stdin.
-# Second argument: "on" starts it, "off" installs it disabled so launchd also
-# skips it at boot, "keep" rewrites the plist without touching whether it runs.
+# Second argument: "on" starts it, "off" installs it disabled, "keep" rewrites the
+# plist without touching whether it runs.
 install_plist() {
   local label="$1" mode="${2:-on}" path="$LAUNCHD_DIR/$1.plist" loaded=0
   if sudo launchctl print "system/$label" > /dev/null 2>&1; then loaded=1; fi
@@ -615,6 +606,13 @@ install_launchd_jobs() {
 SANDBOX
   sudo chown root:wheel "$CONF_DIR/tunnel.sb"
   sudo chmod 644 "$CONF_DIR/tunnel.sb"
+
+  # Everything that varies per install, so the plists can stay static.
+  sudo tee "$CONF_DIR/config" > /dev/null <<CONFIG
+@@EMBED:config@@
+CONFIG
+  sudo chown root:wheel "$CONF_DIR/config"
+  sudo chmod 644 "$CONF_DIR/config"
 
   # Quoted heredoc: the script is full of $stdin and #{} that must survive.
   sudo tee "$CONF_DIR/tunnel.rb" > /dev/null <<'TUNNELRB'

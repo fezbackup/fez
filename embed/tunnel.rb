@@ -9,8 +9,13 @@
 require 'openssl'
 require 'socket'
 
-CONF, HOST, PORT, SNI = ARGV
-abort "usage: tunnel.rb CONF_DIR HOST PORT SNI" if SNI.nil?
+# Not in the arg list where ps shows it, nor ENV where a stale value could stand in.
+config = {}
+File.readlines('/etc/fez/config').each { |l| k, v = l.split('=', 2); config[k.strip] = v.strip if v }
+
+CONF = '/etc/fez'
+HOST, PORT, SNI = config['HOST'], config['PORT'], config[ARGV[0].to_s]
+abort 'usage: tunnel.rb SMB|ADMIN' if SNI.to_s.empty? || HOST.to_s.empty?
 
 # The key arrives on fd 4, opened by root before privileges were dropped.
 key = IO.new(4).read

@@ -287,16 +287,7 @@ generate_client_identity() {
     return 0
   fi
 
-  # Self-signed: the server trusts this one cert, no CA to manage. CA:TRUE with
-  # keyCertSign, because OpenSSL will not take it as its own issuer otherwise
-  # and RFC 5280 requires the two together.
-  #
-  # The subject must be unique. OpenSSL indexes its trust store by subject, so
-  # a bundle of certs all called CN=localhost only ever authenticates one of
-  # them.
-  #
-  # A config file, not -addext: the LibreSSL on Monterey and earlier has no
-  # -addext. x509_extensions works everywhere.
+  # Self-signed: the server trusts this one cert.
   cat > "$WORK_DIR/client.cnf" <<CLIENTCNF
 [req]
 distinguished_name = dn
@@ -2821,8 +2812,8 @@ fetch_server_certificate() {
 # ----------------------------------------------------------- the tunnel -----
 
 # Drops a plist in place and reloads it. Reads the plist on stdin.
-# Second argument: "on" starts it, "off" installs it disabled so launchd also
-# skips it at boot, "keep" rewrites the plist without touching whether it runs.
+# Second argument: "on" starts it, "off" installs it disabled, "keep" rewrites the
+# plist without touching whether it runs.
 install_plist() {
   local label="$1" mode="${2:-on}" path="$LAUNCHD_DIR/$1.plist" loaded=0
   if sudo launchctl print "system/$label" > /dev/null 2>&1; then loaded=1; fi
@@ -2892,20 +2883,39 @@ SANDBOX
   sudo chown root:wheel "$CONF_DIR/tunnel.sb"
   sudo chmod 644 "$CONF_DIR/tunnel.sb"
 
+  # Everything that varies per install, so the plists can stay static.
+  sudo tee "$CONF_DIR/config" > /dev/null <<CONFIG
+# Read by tunnel.rb at startup.
+HOST=$SSH_HOST
+PORT=$REMOTE_TLS_PORT
+SMB=$SERVER_NAME
+ADMIN=$ADMIN_NAME
+CONFIG
+  sudo chown root:wheel "$CONF_DIR/config"
+  sudo chmod 644 "$CONF_DIR/config"
+
   # Quoted heredoc: the script is full of $stdin and #{} that must survive.
   sudo tee "$CONF_DIR/tunnel.rb" > /dev/null <<'TUNNELRB'
 #!/usr/bin/ruby
-# Relays the launchd socket on fd 0 and 1 to the server over mutual TLS.
-# Replaces openssl s_client, whose LibreSSL build spins at 100% cpu on a closed
-# connection and cannot be told to stop without it eating bytes of the stream.
+
+#
+# Drop-in replacement for openssl s_client, which on macOS does not have
+# good no_ign_eof support. Meant to be run as an inetd socket, with fd
+# 0/1 connected to read and write ends of the network socket.
+#
+
 require 'openssl'
 require 'socket'
 
-CONF, HOST, PORT, SNI = ARGV
-abort "usage: tunnel.rb CONF_DIR HOST PORT SNI" if SNI.nil?
+# Not in the arg list where ps shows it, nor ENV where a stale value could stand in.
+config = {}
+File.readlines('/etc/fez/config').each { |l| k, v = l.split('=', 2); config[k.strip] = v.strip if v }
 
-# The key arrives on fd 4, opened by root before privileges were dropped, so
-# this process never needs read access to the file itself.
+CONF = '/etc/fez'
+HOST, PORT, SNI = config['HOST'], config['PORT'], config[ARGV[0].to_s]
+abort 'usage: tunnel.rb SMB|ADMIN' if SNI.to_s.empty? || HOST.to_s.empty?
+
+# The key arrives on fd 4, opened by root before privileges were dropped.
 key = IO.new(4).read
 
 ctx = OpenSSL::SSL::SSLContext.new
@@ -3014,7 +3024,7 @@ PLIST
   <array>
     <string>/bin/bash</string>
     <string>-c</string>
-    <string>exec 4&lt; &lt;(/bin/cat $CONF_DIR/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f $CONF_DIR/tunnel.sb /usr/bin/ruby --disable-gems $CONF_DIR/tunnel.rb $CONF_DIR $SSH_HOST $REMOTE_TLS_PORT $SERVER_NAME"</string>
+    <string>exec 4&lt; &lt;(/bin/cat /etc/fez/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f /etc/fez/tunnel.sb /usr/bin/ruby --disable-gems /etc/fez/tunnel.rb SMB"</string>
   </array>
   <key>StandardErrorPath</key>
   <string>$LOG_FILE</string>
@@ -3061,8 +3071,8 @@ PLIST
   <array>
     <string>/bin/bash</string>
     <string>-c</string>
-    <!-- after reading the key, openssl is run as the nobody user, in a seatbelt sandbox -->
-    <string>exec 4&lt; &lt;(/bin/cat $CONF_DIR/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f $CONF_DIR/tunnel.sb /usr/bin/ruby --disable-gems $CONF_DIR/tunnel.rb $CONF_DIR $SSH_HOST $REMOTE_TLS_PORT $ADMIN_NAME"</string>
+    <!-- after reading the key, ruby is run as the nobody user, in a seatbelt sandbox -->
+    <string>exec 4&lt; &lt;(/bin/cat /etc/fez/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f /etc/fez/tunnel.sb /usr/bin/ruby --disable-gems /etc/fez/tunnel.rb ADMIN"</string>
   </array>
   <key>StandardErrorPath</key>
   <string>$LOG_FILE</string>

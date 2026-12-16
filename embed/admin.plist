@@ -27,8 +27,8 @@
   <array>
     <string>/bin/bash</string>
     <string>-c</string>
-    <!-- after reading the key, openssl is run as the nobody user, in a seatbelt sandbox -->
-    <string>exec 4&lt; &lt;(/bin/cat $CONF_DIR/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f $CONF_DIR/tunnel.sb /usr/bin/ruby --disable-gems $CONF_DIR/tunnel.rb $CONF_DIR $SSH_HOST $REMOTE_TLS_PORT $ADMIN_NAME"</string>
+    <!-- after reading the key, ruby is run as the nobody user, in a seatbelt sandbox -->
+    <string>exec 4&lt; &lt;(/bin/cat /etc/fez/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f /etc/fez/tunnel.sb /usr/bin/ruby --disable-gems /etc/fez/tunnel.rb ADMIN"</string>
   </array>
   <key>StandardErrorPath</key>
   <string>$LOG_FILE</string>

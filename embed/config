@@ -1,0 +1,5 @@
+# Read by tunnel.rb at startup.
+HOST=$SSH_HOST
+PORT=$REMOTE_TLS_PORT
+SMB=$SERVER_NAME
+ADMIN=$ADMIN_NAME
