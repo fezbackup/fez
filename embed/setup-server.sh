@@ -74,20 +74,27 @@ if [ ! -s /etc/fez/sni-prefix ]; then
 fi
 SNI_PREFIX="$(cat /etc/fez/sni-prefix)"
 
-echo "--- installing the server"
-cat > /etc/fez/common.js <<'COMMONJS'
-@@EMBED:common.js@@
-COMMONJS
-cat > /etc/fez/server.js <<'SERVERJS'
-@@EMBED:server.js@@
-SERVERJS
-cat > /etc/fez/enroll.js <<'ENROLLJS'
-@@EMBED:enroll.js@@
-ENROLLJS
-cat > /etc/fez/admin.js <<'ADMINJS'
-@@EMBED:admin.js@@
-ADMINJS
-chmod 644 /etc/fez/common.js /etc/fez/server.js /etc/fez/enroll.js /etc/fez/admin.js
+echo "--- writing the server sources"
+mkdir -p /etc/fez/build
+cat > /etc/fez/build/go.mod <<'GOMOD'
+@@EMBED:go.mod@@
+GOMOD
+cat > /etc/fez/build/main.go <<'MAINGO'
+@@EMBED:main.go@@
+MAINGO
+cat > /etc/fez/build/log.go <<'LOGGO'
+@@EMBED:log.go@@
+LOGGO
+cat > /etc/fez/build/enroll.go <<'ENROLLGO'
+@@EMBED:enroll.go@@
+ENROLLGO
+cat > /etc/fez/build/admin.go <<'ADMINGO'
+@@EMBED:admin.go@@
+ADMINGO
+cat > /etc/fez/build/style.go <<'STYLEGO'
+@@EMBED:style.go@@
+STYLEGO
+chmod 644 /etc/fez/build/go.mod /etc/fez/build/*.go
 
 echo "--- setting up share '$SHARE'"
 SHARE_CREATED=0
@@ -123,8 +130,6 @@ cat > /etc/fez/timemachine-entrypoint <<'TMENTRY'
 TMENTRY
 chmod 755 /etc/fez/timemachine-entrypoint
 
-# Empty on purpose: the inline dockerfile copies nothing.
-mkdir -p /etc/fez/build
 
 # Fifos, not files: a write blocks until the watcher reads it, and a write with
 # nothing listening fails at once instead of being lost.

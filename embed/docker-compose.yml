@@ -39,20 +39,25 @@ services:
 
   # Everything else: terminates mTLS, routes by SNI, serves enroll and admin.
   fez:
-    image: fez-node:local
-    # Official alpine plus node, nothing else.
+    image: fez-server:local
+    # Built here from the sources setup put in ./build, with alpine's own go.
+    # The final stage keeps alpine because the admin pages shell out to du.
     build:
       context: ./build
       dockerfile_inline: |
+        FROM alpine:3.24 AS build
+        RUN apk add --no-cache go
+        COPY go.mod *.go /src/
+        RUN cd /src && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /fez .
         FROM alpine:3.24
-        RUN apk add --no-cache nodejs
+        COPY --from=build /fez /usr/local/bin/fez
     container_name: fez
     hostname: fez
     restart: always
     logging: *fez-logging
     depends_on:
       - samba
-    command: ["node", "/app/server.js"]
+    command: ["/usr/local/bin/fez"]
     read_only: true
     cap_drop:
       - ALL
@@ -67,10 +72,6 @@ services:
     ports:
       - "${TLS_PORT}:8443"
     volumes:
-      - /etc/fez/common.js:/app/common.js:ro
-      - /etc/fez/server.js:/app/server.js:ro
-      - /etc/fez/admin.js:/app/admin.js:ro
-      - /etc/fez/enroll.js:/app/enroll.js:ro
       - /etc/fez/install.sh:/app/install.sh:ro
       - /etc/fez/sni-prefix:/etc/fez/sni-prefix:ro
       - /etc/fez/server-cert.pem:/etc/fez/server-cert.pem:ro

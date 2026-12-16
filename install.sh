@@ -462,810 +462,1737 @@ if [ ! -s /etc/fez/sni-prefix ]; then
 fi
 SNI_PREFIX="$(cat /etc/fez/sni-prefix)"
 
-echo "--- installing the server"
-cat > /etc/fez/common.js <<'COMMONJS'
-'use strict';
-// Logging shared across the one server process: diagnostics, the nginx
-// combined access log for http, and the stream log for piped SMB.
+echo "--- writing the server sources"
+mkdir -p /etc/fez/build
+cat > /etc/fez/build/go.mod <<'GOMOD'
+module fez
 
-function log(...args) {
-  console.log(new Date().toISOString(), ...args);
+go 1.23
+GOMOD
+cat > /etc/fez/build/main.go <<'MAINGO'
+package main
+
+import (
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+type route int
+
+const (
+	routeNone route = iota
+	routeSMB
+	routeAdmin
+	routeEnroll
+)
+
+var (
+	confDir   = env("FEZ_DIR", "/etc/fez")
+	bindAddr  = env("BIND", "0.0.0.0")
+	listenAt  = env("PORT", "8443")
+	sambaAddr = env("SAMBA_ADDR", "samba:4445")
+	sniPrefix string
+	clients   *bundle
+	admins    *bundle
+)
+
+func env(name, fallback string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return fallback
 }
 
-const CLF_MONTHS = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
+// Each bundle entry is the device certificate itself, so trust is an exact
+// fingerprint match; re-read on mtime, which replaces any reload signal.
+type bundle struct {
+	path  string
+	mu    sync.Mutex
+	mtime time.Time
+	certs map[string]bool
+}
+
+func newBundle(path string) *bundle {
+	return &bundle{path: path, certs: map[string]bool{}}
+}
+
+func (b *bundle) current() map[string]bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	info, err := os.Stat(b.path)
+	if err != nil {
+		return b.certs
+	}
+	if info.ModTime().Equal(b.mtime) {
+		return b.certs
+	}
+	raw, err := os.ReadFile(b.path)
+	if err != nil {
+		return b.certs
+	}
+	certs := map[string]bool{}
+	for rest := raw; len(rest) > 0; {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			logf("ignoring an unparseable block in %s", b.path)
+			continue
+		}
+		certs[fingerprint(block.Bytes)] = true
+	}
+	b.mtime, b.certs = info.ModTime(), certs
+	logf("trusting %d certificate(s) from %s", len(certs), b.path)
+	return certs
+}
+
+func (b *bundle) has(fp string) bool { return b.current()[fp] }
+func (b *bundle) size() int          { return len(b.current()) }
+
+func fingerprint(der []byte) string {
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:])
+}
+
+func routeFor(sni string) route {
+	if sniPrefix == "" || !strings.HasPrefix(sni, sniPrefix+".") {
+		return routeNone
+	}
+	switch routeName(sni) {
+	case "fez.internal":
+		return routeSMB
+	case "admin.fez.internal":
+		return routeAdmin
+	case "public.fez.internal":
+		return routeEnroll
+	}
+	return routeNone
+}
+
+// Only the certificates in this bundle are accepted, by exact match.
+func pinnedTo(b *bundle) func([][]byte, [][]*x509.Certificate) error {
+	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+		if len(rawCerts) == 0 {
+			return errors.New("no certificate presented")
+		}
+		if !b.has(fingerprint(rawCerts[0])) {
+			return fmt.Errorf("untrusted certificate %s", fingerprint(rawCerts[0])[:16])
+		}
+		return nil
+	}
+}
+
+// Yields connections handed to it, so one accept loop feeds net/http for the
+// web routes while SMB is piped straight through.
+type handoff struct {
+	conns chan net.Conn
+	addr  net.Addr
+	once  sync.Once
+}
+
+func (h *handoff) Accept() (net.Conn, error) {
+	c, ok := <-h.conns
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return c, nil
+}
+
+func (h *handoff) Close() error   { h.once.Do(func() { close(h.conns) }); return nil }
+func (h *handoff) Addr() net.Addr { return h.addr }
+
+// Pipes one authenticated client to samba and logs the session.
+func toSamba(conn *tls.Conn) {
+	at := time.Now()
+	client := host(conn.RemoteAddr().String())
+	defer conn.Close()
+
+	up, err := net.DialTimeout("tcp", sambaAddr, 10*time.Second)
+	if err != nil {
+		logf("samba dial refused for %s: %v", client, err)
+		stream(client, at, 502, 0, 0, "-")
+		return
+	}
+	defer up.Close()
+	src := "-"
+	if local, ok := up.LocalAddr().(*net.TCPAddr); ok {
+		src = fmt.Sprint(local.Port)
+	}
+
+	var sent, received int64
+	done := make(chan struct{}, 2)
+	go func() { received, _ = io.Copy(up, conn); done <- struct{}{} }()
+	go func() { sent, _ = io.Copy(conn, up); done <- struct{}{} }()
+	// Both directions, or the counts are read before the copies have set them.
+	<-done
+	conn.Close()
+	up.Close()
+	<-done
+	stream(client, at, 200, received, sent, src)
+}
+
+func main() {
+	raw, err := os.ReadFile(confDir + "/sni-prefix")
+	if err != nil {
+		logf("cannot read the sni prefix: %v", err)
+		os.Exit(1)
+	}
+	sniPrefix = strings.TrimSpace(string(raw))
+	clients = newBundle(confDir + "/client-certs.pem")
+	admins = newBundle(confDir + "/admin-certs.pem")
+
+	cert, err := tls.LoadX509KeyPair(confDir+"/server-cert.pem", confDir+"/server-key.pem")
+	if err != nil {
+		logf("cannot load the server certificate: %v", err)
+		os.Exit(1)
+	}
+
+	base := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	// Per SNI, because only some routes want a certificate at all. No ClientCAs
+	// is deliberate: it is what stops go advertising the bundle as CA names.
+	base.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		c := base.Clone()
+		c.GetConfigForClient = nil
+		switch routeFor(hello.ServerName) {
+		case routeSMB:
+			c.ClientAuth = tls.RequireAnyClientCert
+			c.VerifyPeerCertificate = pinnedTo(clients)
+			return c, nil
+		case routeAdmin:
+			// No administrator enrolled means the pages are not served at all.
+			if admins.size() == 0 {
+				return nil, errors.New("no administrator is enrolled")
+			}
+			c.ClientAuth = tls.RequireAnyClientCert
+			c.VerifyPeerCertificate = pinnedTo(admins)
+			return c, nil
+		case routeEnroll:
+			c.ClientAuth = tls.NoClientCert
+			return c, nil
+		}
+		// Refused before our own certificate is sent, so nothing is learned.
+		return nil, fmt.Errorf("no route for %q", hello.ServerName)
+	}
+
+	ln, err := net.Listen("tcp", net.JoinHostPort(bindAddr, listenAt))
+	if err != nil {
+		logf("cannot listen: %v", err)
+		os.Exit(1)
+	}
+
+	web := &handoff{conns: make(chan net.Conn), addr: ln.Addr()}
+	server := &http.Server{
+		Handler:           http.HandlerFunc(serve),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	go server.Serve(web)
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-stop
+		logf("shutting down")
+		ln.Close()
+		os.Exit(0)
+	}()
+
+	logf("fez on %s:%s, samba at %s", bindAddr, listenAt, sambaAddr)
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func(conn net.Conn) {
+			tc := tls.Server(conn, base)
+			tc.SetDeadline(time.Now().Add(30 * time.Second))
+			if err := tc.Handshake(); err != nil {
+				logf("handshake refused from %s: %v", host(conn.RemoteAddr().String()), err)
+				conn.Close()
+				return
+			}
+			tc.SetDeadline(time.Time{})
+			if routeFor(tc.ConnectionState().ServerName) == routeSMB {
+				toSamba(tc)
+				return
+			}
+			web.conns <- tc
+		}(conn)
+	}
+}
+
+// One entry point for both web routes, so every request is logged once.
+func serve(w http.ResponseWriter, r *http.Request) {
+	at := time.Now()
+	rec := &recorder{ResponseWriter: w}
+	var redact func(string) string
+	sni := ""
+	if r.TLS != nil {
+		sni = r.TLS.ServerName
+	}
+	switch routeFor(sni) {
+	case routeAdmin:
+		adminHandler(rec, r)
+	case routeEnroll:
+		redact = redactCode
+		enrollHandler(rec, r)
+	default:
+		http.Error(rec, "not found\n", http.StatusNotFound)
+	}
+	access(rec, r, at, redact)
+}
+MAINGO
+cat > /etc/fez/build/log.go <<'LOGGO'
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+// Diagnostics, distinct from the access logs below.
+func logf(format string, args ...any) {
+	fmt.Fprintf(os.Stdout, "%s %s\n", time.Now().UTC().Format(time.RFC3339),
+		fmt.Sprintf(format, args...))
+}
 
 // nginx $time_local, e.g. 10/Dec/2026:11:24:23 +0000
-function clfTime(d) {
-  const p = (n) => String(n).padStart(2, '0');
-  const off = -d.getTimezoneOffset();
-  return `${p(d.getDate())}/${CLF_MONTHS[d.getMonth()]}/${d.getFullYear()}:${p(d.getHours())}:`
-    + `${p(d.getMinutes())}:${p(d.getSeconds())} ${off < 0 ? '-' : '+'}`
-    + `${p(Math.floor(Math.abs(off) / 60))}${p(Math.abs(off) % 60)}`;
+func clfTime(t time.Time) string {
+	return t.Format("02/Jan/2006:15:04:05 -0700")
 }
 
 // nginx escaping, so a hostile user-agent cannot forge a whole log line.
-function clfQuote(v) {
-  return '"' + String(v || '-').replace(/[\\"]/g, '\\$&')
-    .replace(/[\x00-\x1f\x7f]/g, (c) => '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0')) + '"';
+func clfQuote(v string) string {
+	if v == "" {
+		v = "-"
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, c := range []byte(v) {
+		switch {
+		case c == '\\' || c == '"':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case c < 0x20 || c == 0x7f:
+			fmt.Fprintf(&b, "\\x%02x", c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 // Every routed name is <prefix>.<route>, and the prefix is the shared secret.
-function route(servername) {
-  return String(servername || '').replace(/^[^.]+\./, '');
+func routeName(sni string) string {
+	if i := strings.IndexByte(sni, '.'); i >= 0 {
+		return sni[i+1:]
+	}
+	return ""
+}
+
+// Captures what the combined log needs that the handler would otherwise eat.
+type recorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int
+}
+
+func (r *recorder) WriteHeader(status int) {
+	if r.status == 0 {
+		r.status = status
+	}
+	r.ResponseWriter.WriteHeader(status)
+}
+
+func (r *recorder) Write(p []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	n, err := r.ResponseWriter.Write(p)
+	r.bytes += n // $body_bytes_sent counts the body only, not the headers
+	return n, err
 }
 
 // nginx "combined" plus $ssl_server_name, so the route is on every line. The
-// query is always dropped and redact() hides anything secret left in the path.
-function access(req, res, redact) {
-  const at = new Date();
-  let bytes = 0; // $body_bytes_sent counts the body only, not the headers
-  const write = res.write.bind(res);
-  const end = res.end.bind(res);
-  const count = (c, e) => {
-    if (c && typeof c !== 'function') bytes += Buffer.byteLength(c, typeof e === 'string' ? e : undefined);
-  };
-  res.write = (c, ...a) => { count(c, a[0]); return write(c, ...a); };
-  res.end = (c, ...a) => { count(c, a[0]); return end(c, ...a); };
-  res.on('finish', () => {
-    const addr = String(req.socket.remoteAddress || '-').replace(/^::ffff:/, '');
-    let uri = String(req.url).split('?')[0];
-    if (redact) uri = redact(uri);
-    console.log(`${addr} - - [${clfTime(at)}] `
-      + clfQuote(`${req.method} ${uri} HTTP/${req.httpVersion}`)
-      + ` ${res.statusCode} ${bytes} ${clfQuote(req.headers.referer)} `
-      + clfQuote(req.headers['user-agent']) + ' '
-      + clfQuote(route(req.socket.servername)));
-  });
+// query is always dropped and redact hides anything secret left in the path.
+func access(w *recorder, r *http.Request, at time.Time, redact func(string) string) {
+	uri := r.URL.Path
+	if redact != nil {
+		uri = redact(uri)
+	}
+	sni := ""
+	if r.TLS != nil {
+		sni = routeName(r.TLS.ServerName)
+	}
+	status := w.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	fmt.Printf("%s - - [%s] %s %d %d %s %s %s\n",
+		host(r.RemoteAddr), clfTime(at),
+		clfQuote(fmt.Sprintf("%s %s %s", r.Method, uri, r.Proto)),
+		status, w.bytes,
+		clfQuote(r.Referer()), clfQuote(r.UserAgent()), clfQuote(sni))
 }
 
 // nginx stream "basic", labelled: up is from the client, down is to it. src is
 // the port samba sees us dial from, which is how its own log lines correlate.
-function stream(client, startedAt, status, up, down, src) {
-  const seconds = ((Date.now() - startedAt) / 1000).toFixed(3);
-  console.log(`${client} [${clfTime(new Date(startedAt))}] Samba TCP ${status}`
-    + ` ${up} up ${down} down ${seconds}s src ${src}`);
+func stream(client string, at time.Time, status, up, down int64, src string) {
+	fmt.Printf("%s [%s] Samba TCP %d %d up %d down %.3fs src %s\n",
+		client, clfTime(at), status, up, down, time.Since(at).Seconds(), src)
 }
 
-module.exports = { log, clfTime, access, stream };
-COMMONJS
-cat > /etc/fez/server.js <<'SERVERJS'
-'use strict';
-// The whole front door: terminates mTLS, routes by SNI, pipes SMB through to
-// samba and serves enroll and admin here. Replaces the tls proxy entirely.
-
-const tls = require('node:tls');
-const http = require('node:http');
-const net = require('node:net');
-const fs = require('node:fs');
-const crypto = require('node:crypto');
-const { log, stream } = require('./common.js');
-const admin = require('./admin.js');
-const enroll = require('./enroll.js');
-
-const CONF = process.env.FEZ_DIR || '/etc/fez';
-const BIND = process.env.BIND || '0.0.0.0';
-const PORT = Number(process.env.PORT || 8443);
-const SAMBA_HOST = process.env.SAMBA_HOST || 'samba';
-const SAMBA_PORT = Number(process.env.SAMBA_PORT || 4445);
-const PREFIX = fs.readFileSync(`${CONF}/sni-prefix`, 'utf8').trim();
-
-const PEM = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
-
-// Each bundle entry is the device certificate itself, so trust is an exact
-// fingerprint match; re-read on mtime, which replaces the old reload signal.
-function bundle(file) {
-  let cache = { mtime: -1, set: new Set() };
-  return () => {
-    let stat;
-    try {
-      stat = fs.statSync(file);
-    } catch {
-      return cache.set;
-    }
-    if (stat.mtimeMs === cache.mtime) return cache.set;
-    const set = new Set();
-    for (const block of (fs.readFileSync(file, 'utf8').match(PEM) || [])) {
-      try {
-        set.add(new crypto.X509Certificate(block).fingerprint256);
-      } catch {
-        log('ignoring an unparseable block in', file);
-      }
-    }
-    cache = { mtime: stat.mtimeMs, set };
-    log('trusting', set.size, 'certificate(s) from', file);
-    return set;
-  };
+// Address without the port, leaving bracketed IPv6 literals readable.
+func host(addr string) string {
+	if i := strings.LastIndexByte(addr, ':'); i > 0 {
+		return strings.Trim(addr[:i], "[]")
+	}
+	return addr
 }
+LOGGO
+cat > /etc/fez/build/enroll.go <<'ENROLLGO'
+package main
 
-const clients = bundle(`${CONF}/client-certs.pem`);
-const admins = bundle(`${CONF}/admin-certs.pem`);
-
-const ROUTES = new Map([
-  [`${PREFIX}.fez.internal`, 'smb'],
-  [`${PREFIX}.admin.fez.internal`, 'admin'],
-  [`${PREFIX}.public.fez.internal`, 'enroll'],
-]);
-
-const web = http.createServer((req, res) => {
-  if (req.socket.fezRoute === 'admin') return admin.handle(req, res);
-  return enroll.handle(req, res);
-});
-web.headersTimeout = 15_000;
-web.requestTimeout = 30_000;
-
-// Pipes one authenticated client to samba and logs the session.
-function toSamba(sock, client) {
-  const startedAt = Date.now();
-  const up = net.connect(SAMBA_PORT, SAMBA_HOST);
-  let connected = false;
-  let status = 200;
-  let logged = false;
-  let src = '-'; // captured on connect, because destroy() clears it
-
-  const finish = () => {
-    if (logged) return;
-    logged = true;
-    stream(client, startedAt, status, sock.bytesRead, sock.bytesWritten, src);
-    sock.destroy();
-    up.destroy();
-  };
-
-  sock.on('close', finish);
-  up.on('close', finish);
-  sock.on('error', (err) => log('client', client, 'error:', err.message));
-  up.on('error', (err) => {
-    if (!connected) status = 502;
-    log('samba', connected ? 'connection failed' : 'dial refused', 'for', client + ':', err.message);
-    finish();
-  });
-  up.on('connect', () => {
-    connected = true;
-    src = up.localPort;
-    sock.pipe(up);
-    up.pipe(sock);
-  });
-}
-
-const server = tls.createServer({
-  cert: fs.readFileSync(`${CONF}/server-cert.pem`),
-  key: fs.readFileSync(`${CONF}/server-key.pem`),
-  minVersion: 'TLSv1.2',
-  // Asked for on every route, then checked here. No ca is given on purpose:
-  // it is what makes node advertise no CA names, which would be the roster.
-  requestCert: true,
-  rejectUnauthorized: false,
-}, (sock) => {
-  const route = ROUTES.get(sock.servername || '');
-  const client = String(sock.remoteAddress || '-').replace(/^::ffff:/, '');
-  const fingerprint = (sock.getPeerCertificate() || {}).fingerprint256;
-
-  // Anything unrouted is dropped unanswered, so there is nothing to fingerprint.
-  if (!route) return sock.destroy();
-
-  if (route === 'smb') {
-    if (!fingerprint || !clients().has(fingerprint)) {
-      log('refused smb from', client, fingerprint ? 'untrusted certificate' : 'with no certificate');
-      return sock.destroy();
-    }
-    return toSamba(sock, client);
-  }
-
-  if (route === 'admin') {
-    // No admin certificate enrolled means the admin pages are not served at all.
-    if (!admins().size) {
-      log('refused admin from', client + ': no administrator is enrolled');
-      return sock.destroy();
-    }
-    if (!fingerprint || !admins().has(fingerprint)) {
-      log('refused admin from', client, fingerprint ? 'untrusted certificate' : 'with no certificate');
-      return sock.destroy();
-    }
-  }
-
-  sock.fezRoute = route;
-  web.emit('connection', sock);
-});
-
-// A plaintext or bad-SNI probe lands here; it got no bytes, so just count it.
-server.on('tlsClientError', (err, sock) => {
-  const peer = sock && sock.remoteAddress ? sock.remoteAddress.replace(/^::ffff:/, '') : '-';
-  log('handshake refused from', peer + ':', err.message.split('\n')[0]);
-});
-
-enroll.subscribe(admin.applyEnrollment);
-
-server.listen(PORT, BIND, () => {
-  log('fez on', BIND + ':' + PORT, 'routing', [...ROUTES.keys()].length, 'names');
-  log('smb ->', SAMBA_HOST + ':' + SAMBA_PORT);
-});
-
-for (const signal of ['SIGTERM', 'SIGINT']) {
-  process.on(signal, () => {
-    log('shutting down');
-    server.close();
-    process.exit(0);
-  });
-}
-SERVERJS
-cat > /etc/fez/enroll.js <<'ENROLLJS'
-'use strict';
-// Lets a new Mac hand over its cert without ssh access: trades an invitation
-// code for an enrollment. server.js routes the public SNI here.
-
-const crypto = require('node:crypto');
-const fs = require('node:fs');
-const { log, access } = require('./common.js');
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
 
 // A certificate is ~1-2 KB. Anything much larger is not a certificate.
-const MAX_BODY = 16 * 1024;
-const CODE_PATTERN = /^[a-f0-9]{32}$/;
-const ENROLL_FILE = process.env.ENROLL_FILE || '/etc/fez/enrollments.json';
+const maxBody = 16 * 1024
 
-let cache = { mtime: -1, byHash: new Map() }; // stat-time cache of ENROLL_FILE
+var (
+	codePattern  = regexp.MustCompile(`^[a-f0-9]{32}$`)
+	enrollPath   = regexp.MustCompile(`^/enroll/([^/]+)$`)
+	enrollFile   = env("ENROLL_FILE", "/etc/fez/enrollments.json")
+	pendingMu    sync.Mutex
+	pendingMtime time.Time
+	pendingCache = map[string]invitation{}
+)
 
-function json(res, status, body) {
-  const payload = Buffer.from(JSON.stringify(body));
-  res.writeHead(status, {
-    'content-type': 'application/json',
-    'content-length': payload.length,
-    'cache-control': 'no-store',
-  });
-  res.end(payload);
+type invitation struct {
+	Hash    string `json:"hash"`
+	User    string `json:"user"`
+	Sealed  string `json:"sealed"`
+	Expires int64  `json:"expires"`
 }
 
-// Reads a request body, refusing anything oversized rather than buffering it.
-function readBody(req, limit = MAX_BODY) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    req.on('data', (chunk) => {
-      size += chunk.length;
-      if (size > limit) {
-        reject(new Error('body too large'));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
-  });
+func redactCode(uri string) string {
+	if strings.HasPrefix(uri, "/enroll/") {
+		return "/enroll/<code>"
+	}
+	return uri
 }
 
 // Separate digests: the stored id must not also be the encryption key.
-function idOf(code) {
-  return crypto.createHash('sha256').update('fez-id:' + code).digest('hex');
+func idOf(code string) string {
+	sum := sha256.Sum256([]byte("fez-id:" + code))
+	return hex.EncodeToString(sum[:])
 }
 
-function keyOf(code) {
-  return crypto.createHash('sha256').update('fez-key:' + code).digest();
-}
-
-function openPassword(code, sealed) {
-  const [iv, tag, body] = String(sealed || '').split('.');
-  const d = crypto.createDecipheriv('aes-256-gcm', keyOf(code), Buffer.from(iv, 'hex'));
-  d.setAuthTag(Buffer.from(tag, 'hex'));
-  return Buffer.concat([d.update(Buffer.from(body, 'hex')), d.final()]).toString('utf8');
-}
-
-// admin-ui owns the file and stores only hashes and share passwords encrypted
-// with the hash.
-function pendingByHash() {
-  let stat;
-  try {
-    stat = fs.statSync(ENROLL_FILE);
-  } catch {
-    return new Map();
-  }
-  if (stat.mtimeMs === cache.mtime) return cache.byHash;
-
-  const byHash = new Map();
-  try {
-    for (const entry of JSON.parse(fs.readFileSync(ENROLL_FILE, 'utf8'))) {
-      if (entry && typeof entry.hash === 'string') byHash.set(entry.hash, entry);
-    }
-  } catch (err) {
-    log('cannot read', ENROLL_FILE + ':', err.message);
-    return cache.byHash;
-  }
-  cache = { mtime: stat.mtimeMs, byHash };
-  return byHash;
-}
-
-// Set by server.js to admin.applyEnrollment; one process, so no bus.
-let subscriber = null;
-
-function publish(event) {
-  if (!subscriber) {
-    log('no subscriber for', event.type, 'event');
-    return;
-  }
-  subscriber(event);
-}
-
-// ---------------------------------------------------------------- public ----
-
-// Internet facing, one route: PUT /enroll/<code>
-async function handle(req, res) {
-  access(req, res, (uri) => uri.replace(/^(\/enroll\/).+$/, '$1<code>'));
-  const url = new URL(req.url, 'http://localhost');
-  const match = url.pathname.match(/^\/enroll\/([^/]+)$/);
-
-  if (req.method !== 'PUT' || !match) {
-    json(res, 404, { error: 'not found' });
-    return;
-  }
-
-  const code = match[1];
-  if (!CODE_PATTERN.test(code)) {
-    json(res, 404, { error: 'unknown code' });
-    return;
-  }
-
-  const entry = pendingByHash().get(idOf(code));
-  if (!entry || (entry.expires && entry.expires <= Date.now())) {
-    json(res, 404, { error: 'unknown code' });
-    return;
-  }
-
-  let cert;
-  try {
-    cert = await readBody(req);
-  } catch {
-    json(res, 413, { error: 'certificate too large' });
-    return;
-  }
-
-  // Parsed, not pattern matched, so junk can't reach the trusted bundle.
-  let parsed;
-  try {
-    parsed = new crypto.X509Certificate(cert);
-  } catch {
-    json(res, 400, { error: 'not a certificate' });
-    return;
-  }
-
-  // Before publishing: a failure here must not spend the invitation.
-  let password;
-  try {
-    password = openPassword(code, entry.sealed);
-  } catch (err) {
-    log('cannot unseal password for', entry.user + ':', err.message);
-    json(res, 500, { error: 'could not unseal the share password' });
-    return;
-  }
-
-  // The code in the clear proves a client presented it; admin-ui spends it.
-  publish({
-    type: 'enroll',
-    user: entry.user,
-    code,
-    cert: parsed.toString(),
-    fingerprint: parsed.fingerprint256,
-  });
-  log('enrolled', entry.user, parsed.fingerprint256);
-
-  json(res, 200, { user: entry.user, password });
-}
-
-module.exports = { handle, subscribe: (fn) => { subscriber = fn; } };
-ENROLLJS
-cat > /etc/fez/admin.js <<'ADMINJS'
-'use strict';
-
-// Admin pages, reached only with an admin cert. Lists and creates shares,
-// and trusts certs handed over by enroll.js.
-
-const fs = require('node:fs');
-const path = require('node:path');
-const crypto = require('node:crypto');
-const { execFile } = require('node:child_process');
-const { log, access } = require('./common.js');
-
-const CONF_DIR = process.env.FEZ_DIR || '/etc/fez';
-const USERS_DIR = path.join(CONF_DIR, 'users');
-const CLIENT_CERTS = path.join(CONF_DIR, 'client-certs.pem');
-const DATA_DIR = process.env.TM_DATA_DIR || '/tm';
-const INSTALLER = process.env.FEZ_INSTALLER || '/app/install.sh';
-const SERVER_CERT = process.env.FEZ_SERVER_CERT || path.join(CONF_DIR, 'server-cert.pem');
-const SNI_PREFIX = process.env.SNI_PREFIX || '';
-const ENROLL_FILE = process.env.ENROLL_FILE || path.join(CONF_DIR, 'enrollments.json');
-const ENROLL_TTL_MS = 14 * 24 * 60 * 60 * 1000;
-const DOCKER_LOGS = process.env.DOCKER_LOG_DIR || '/var/lib/docker/containers';
-const LOG_TAIL = 1024 * 1024;
-// Off in tests, where there is no proxy or Samba to signal.
-const SIGNAL_PROCESSES = process.env.SIGNAL_PROCESSES !== '0';
-const SIGNAL_DIR = process.env.FEZ_SIGNALS || '/signals';
-
-// Matches ADMIN_LABEL in install.sh; only used for the instructions below.
-const ADMIN_LABEL = 'com.fezbackup.admin';
-
-const USER_PATTERN = /^[a-z0-9][a-z0-9-]{0,30}$/;
-const QUOTA_PATTERN = /^[0-9]{1,6} ?[GTM]$/i;
-
-/** Shown once after a share is created, so the admin can copy the details. */
-let lastInvite = null;
-
-// ------------------------------------------------------------- the shares ---
-
-function readShares() {
-  let files = [];
-  try {
-    files = fs.readdirSync(USERS_DIR).filter((f) => f.endsWith('.conf'));
-  } catch {
-    return [];
-  }
-
-  return files.map((file) => {
-    const body = fs.readFileSync(path.join(USERS_DIR, file), 'utf8');
-    const field = (name) => {
-      const m = body.match(new RegExp('^' + name + '=(.*)$', 'm'));
-      return m ? m[1].trim() : '';
-    };
-    return {
-      name: field('SHARE_NAME') || path.basename(file, '.conf'),
-      user: field('TM_USERNAME'),
-      uid: field('TM_UID'),
-      quota: field('VOLUME_SIZE_LIMIT'),
-      // Kept so a replacement invitation can hand back the share password.
-      password: field('PASSWORD'),
-    };
-  });
-}
-
-function nextUid(shares) {
-  let uid = 1000;
-  for (const share of shares) {
-    const value = Number(share.uid);
-    if (Number.isFinite(value) && value >= uid) uid = value + 1;
-  }
-  return uid;
-}
-
-// du is cheap enough here and avoids walking the tree in this process.
-function diskUsage(share) {
-  return new Promise((resolve) => {
-    execFile('du', ['-sk', path.join(DATA_DIR, share)], { timeout: 20_000 },
-      (err, stdout) => {
-        if (err) return resolve(null);
-        const kb = Number(String(stdout).split(/\s+/)[0]);
-        resolve(Number.isFinite(kb) ? kb : null);
-      });
-  });
-}
-
-function humanSize(kb) {
-  if (kb === null) return 'unknown';
-  const units = [['T', 1024 ** 3], ['G', 1024 ** 2], ['M', 1024], ['K', 1]];
-  for (const [suffix, size] of units) {
-    if (kb >= size) return (kb / size).toFixed(kb >= size * 10 ? 0 : 1) + suffix;
-  }
-  return '0K';
-}
-
-function createShare(name, quota) {
-  const shares = readShares();
-  if (shares.some((s) => s.name === name)) {
-    throw new Error(`share "${name}" already exists`);
-  }
-
-  const dir = path.join(DATA_DIR, name);
-  let owner = null;
-  try {
-    const st = fs.statSync(dir);
-    // Reusing a name keeps the old uid, or the backups inside are unreadable.
-    if (st.isDirectory() && st.uid >= 1000) owner = st.uid;
-  } catch {
-    // nothing there yet
-  }
-
-  const uid = owner === null ? nextUid(shares) : owner;
-  const password = crypto.randomBytes(8).toString('hex');
-
-  // Same format the installer writes for the first share.
-  const conf = [
-    `TM_USERNAME=${name}`,
-    `TM_GROUPNAME=${name}`,
-    `PASSWORD=${password}`,
-    `SHARE_NAME=${name}`,
-    `TM_UID=${uid}`,
-    `TM_GID=${uid}`,
-    `VOLUME_SIZE_LIMIT='${quota || ''}'`,
-    '',
-  ].join('\n');
-
-  fs.writeFileSync(path.join(USERS_DIR, `${name}.conf`), conf, { mode: 0o600 });
-
-  if (owner === null) {
-    // Created 0700, not widened then narrowed, so there is no open window.
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try {
-      // chmod while root still owns it, so no CAP_FOWNER is needed.
-      fs.chmodSync(dir, 0o700);
-      fs.chownSync(dir, uid, uid);
-    } catch (err) {
-      // Worth knowing about: without this the share is readable by other shares.
-      log('WARNING: could not set ownership on', dir, err.message);
-    }
-  } else {
-    log('reusing', dir, 'and its uid', uid);
-  }
-
-  log('created share', name, 'uid', uid);
-  // The container rebuilds smb.conf and re-applies passwords on the nudge.
-  poke('samba');
-  return { name, uid, password };
-}
-
-// --------------------------------------------------------- enroll-queue -----
-
-// Separate digests: the stored id must not also be the encryption key.
-function idOf(code) {
-  return crypto.createHash('sha256').update('fez-id:' + code).digest('hex');
-}
-
-function keyOf(code) {
-  return crypto.createHash('sha256').update('fez-key:' + code).digest();
+func keyOf(code string) []byte {
+	sum := sha256.Sum256([]byte("fez-key:" + code))
+	return sum[:]
 }
 
 // Only a holder of the code can read the password back out.
-function sealPassword(code, password) {
-  const iv = crypto.randomBytes(12);
-  const c = crypto.createCipheriv('aes-256-gcm', keyOf(code), iv);
-  const body = Buffer.concat([c.update(String(password), 'utf8'), c.final()]);
-  return [iv.toString('hex'), c.getAuthTag().toString('hex'), body.toString('hex')].join('.');
+func openPassword(code, sealed string) (string, error) {
+	parts := strings.Split(sealed, ".")
+	if len(parts) != 3 {
+		return "", errors.New("malformed sealed password")
+	}
+	iv, err := hex.DecodeString(parts[0])
+	if err != nil {
+		return "", err
+	}
+	tag, err := hex.DecodeString(parts[1])
+	if err != nil {
+		return "", err
+	}
+	body, err := hex.DecodeString(parts[2])
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(keyOf(code))
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCMWithNonceSize(block, len(iv))
+	if err != nil {
+		return "", err
+	}
+	plain, err := gcm.Open(nil, iv, append(body, tag...), nil)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
+// admin owns the file and stores only hashes and passwords sealed with the code.
+func pendingByHash() map[string]invitation {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	info, err := os.Stat(enrollFile)
+	if err != nil {
+		return pendingCache
+	}
+	if info.ModTime().Equal(pendingMtime) {
+		return pendingCache
+	}
+	raw, err := os.ReadFile(enrollFile)
+	if err != nil {
+		logf("cannot read %s: %v", enrollFile, err)
+		return pendingCache
+	}
+	var list []invitation
+	if err := json.Unmarshal(raw, &list); err != nil {
+		logf("cannot parse %s: %v", enrollFile, err)
+		return pendingCache
+	}
+	byHash := map[string]invitation{}
+	for _, entry := range list {
+		if entry.Hash != "" {
+			byHash[entry.Hash] = entry
+		}
+	}
+	pendingMtime, pendingCache = info.ModTime(), byHash
+	return byHash
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		payload = []byte(`{"error":"could not encode the reply"}`)
+		status = http.StatusInternalServerError
+	}
+	w.Header().Set("content-type", "application/json")
+	w.Header().Set("cache-control", "no-store")
+	w.WriteHeader(status)
+	w.Write(payload)
+}
+
+// Internet facing, one route: PUT /enroll/<code>
+func enrollHandler(w http.ResponseWriter, r *http.Request) {
+	match := enrollPath.FindStringSubmatch(r.URL.Path)
+	if r.Method != http.MethodPut || match == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	code := match[1]
+	if !codePattern.MatchString(code) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown code"})
+		return
+	}
+	entry, ok := pendingByHash()[idOf(code)]
+	if !ok || (entry.Expires != 0 && entry.Expires <= time.Now().UnixMilli()) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown code"})
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	if err != nil || len(body) > maxBody {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "certificate too large"})
+		return
+	}
+
+	// Parsed, not pattern matched, so junk can't reach the trusted bundle.
+	block, _ := pem.Decode(body)
+	if block == nil || block.Type != "CERTIFICATE" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "not a certificate"})
+		return
+	}
+	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "not a certificate"})
+		return
+	}
+
+	// Before publishing: a failure here must not spend the invitation.
+	password, err := openPassword(code, entry.Sealed)
+	if err != nil {
+		logf("cannot unseal password for %s: %v", entry.User, err)
+		writeJSON(w, http.StatusInternalServerError,
+			map[string]string{"error": "could not unseal the share password"})
+		return
+	}
+
+	// The code in the clear proves a client presented it; admin spends it.
+	applyEnrollment(enrollment{
+		User:        entry.User,
+		Code:        code,
+		Cert:        string(pem.EncodeToMemory(block)),
+		Fingerprint: fingerprint(block.Bytes),
+	})
+	logf("enrolled %s %s", entry.User, fmt.Sprintf("%.16s", fingerprint(block.Bytes)))
+
+	writeJSON(w, http.StatusOK, map[string]string{"user": entry.User, "password": password})
+}
+ENROLLGO
+cat > /etc/fez/build/admin.go <<'ADMINGO'
+package main
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"html"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	enrollTTL  = 14 * 24 * time.Hour
+	logTail    = 1024 * 1024
+	maxForm    = 8192
+	adminLabel = "com.fezbackup.admin" // matches ADMIN_LABEL in install.sh
+)
+
+var (
+	usersDir    = filepath.Join(confDir, "users")
+	clientCerts = filepath.Join(confDir, "client-certs.pem")
+	dataDir     = env("TM_DATA_DIR", "/tm")
+	installer   = env("FEZ_INSTALLER", "/app/install.sh")
+	serverCert  = env("FEZ_SERVER_CERT", filepath.Join(confDir, "server-cert.pem"))
+	dockerLogs  = env("DOCKER_LOG_DIR", "/var/lib/docker/containers")
+	signalDir   = env("FEZ_SIGNALS", "/signals")
+	// Off in tests, where there is no samba to signal.
+	signalProcs = os.Getenv("SIGNAL_PROCESSES") != "0"
+
+	userPattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,30}$`)
+	quotaPattern = regexp.MustCompile(`^[0-9]{1,6} ?[GTMgtm]$`)
+	hashPattern  = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	hostPattern  = regexp.MustCompile(`^[A-Za-z0-9.:\[\]-]+$`)
+	loopbackHost = regexp.MustCompile(`^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\]|::1)$`)
+	annotation   = regexp.MustCompile(`^#fez\s+(.*)$`)
+
+	// Guards the bundle, the invitation file and the banner below.
+	adminMu   sync.Mutex
+	lastShown *shown
+)
+
+// Shown once after a share is created, so the admin can copy the details.
+type shown struct {
+	Name     string
+	Password string
+	Kind     string // "new", "replacement" or "password"
+	Code     string
+	Expires  int64
+	Server   string
+	Pin      string
+}
+
+type enrollment struct {
+	User        string
+	Code        string
+	Cert        string
+	Fingerprint string
+}
+
+type share struct {
+	Name, User, UID, Quota, Password string
+}
+
+type trustedCert struct {
+	PEM         string
+	User, Added string
+	Fingerprint string
+	Expires     time.Time
+}
+
+// ------------------------------------------------------------- the shares ---
+
+func readShares() []share {
+	entries, err := os.ReadDir(usersDir)
+	if err != nil {
+		return nil
+	}
+	var out []share
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".conf") {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(usersDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		field := func(name string) string {
+			m := regexp.MustCompile(`(?m)^` + name + `=(.*)$`).FindSubmatch(body)
+			if m == nil {
+				return ""
+			}
+			// The installer single-quotes the quota, which is not part of it.
+			return strings.Trim(strings.TrimSpace(string(m[1])), "'")
+		}
+		name := field("SHARE_NAME")
+		if name == "" {
+			name = strings.TrimSuffix(e.Name(), ".conf")
+		}
+		out = append(out, share{
+			Name:     name,
+			User:     field("TM_USERNAME"),
+			UID:      field("TM_UID"),
+			Quota:    field("VOLUME_SIZE_LIMIT"),
+			Password: field("PASSWORD"), // kept so a replacement can hand it back
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func findShare(name string) (share, bool) {
+	for _, s := range readShares() {
+		if s.Name == name {
+			return s, true
+		}
+	}
+	return share{}, false
+}
+
+func nextUID(shares []share) int {
+	uid := 1000
+	for _, s := range shares {
+		if v, err := strconv.Atoi(s.UID); err == nil && v >= uid {
+			uid = v + 1
+		}
+	}
+	return uid
+}
+
+// du is cheap enough here and avoids walking the tree in this process.
+func diskUsage(name string) int64 {
+	out, err := exec.Command("du", "-sk", filepath.Join(dataDir, name)).Output()
+	if err != nil {
+		return -1
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) == 0 {
+		return -1
+	}
+	kb, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil {
+		return -1
+	}
+	return kb
+}
+
+func humanSize(kb int64) string {
+	if kb < 0 {
+		return "unknown"
+	}
+	for _, u := range []struct {
+		suffix string
+		size   int64
+	}{{"T", 1 << 30}, {"G", 1 << 20}, {"M", 1 << 10}, {"K", 1}} {
+		if kb >= u.size {
+			v := float64(kb) / float64(u.size)
+			if kb >= u.size*10 {
+				return fmt.Sprintf("%.0f%s", v, u.suffix)
+			}
+			return fmt.Sprintf("%.1f%s", v, u.suffix)
+		}
+	}
+	return "0K"
+}
+
+func randomHex(n int) string {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		panic(err) // a failing CSPRNG must not yield a guessable secret
+	}
+	return hex.EncodeToString(buf)
+}
+
+func createShare(name, quota string) (share, error) {
+	shares := readShares()
+	for _, s := range shares {
+		if s.Name == name {
+			return share{}, fmt.Errorf("share %q already exists", name)
+		}
+	}
+
+	dir := filepath.Join(dataDir, name)
+	uid := 0
+	reused := false
+	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		// Reusing a name keeps the old uid, or the backups inside are unreadable.
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid >= 1000 {
+			uid, reused = int(st.Uid), true
+		}
+	}
+	if !reused {
+		uid = nextUID(shares)
+	}
+	password := randomHex(8)
+
+	// Same format the installer writes for the first share.
+	conf := strings.Join([]string{
+		"TM_USERNAME=" + name,
+		"TM_GROUPNAME=" + name,
+		"PASSWORD=" + password,
+		"SHARE_NAME=" + name,
+		"TM_UID=" + strconv.Itoa(uid),
+		"TM_GID=" + strconv.Itoa(uid),
+		"VOLUME_SIZE_LIMIT='" + quota + "'",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(usersDir, name+".conf"), []byte(conf), 0o600); err != nil {
+		return share{}, err
+	}
+
+	if reused {
+		logf("reusing %s and its uid %d", dir, uid)
+	} else {
+		// Created 0700, not widened then narrowed, so there is no open window.
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return share{}, err
+		}
+		// chmod while root still owns it, so no CAP_FOWNER is needed.
+		if err := os.Chmod(dir, 0o700); err != nil {
+			logf("WARNING: could not set mode on %s: %v", dir, err)
+		}
+		if err := os.Chown(dir, uid, uid); err != nil {
+			logf("WARNING: could not set ownership on %s: %v", dir, err)
+		}
+	}
+
+	logf("created share %s uid %d", name, uid)
+	// The container rebuilds smb.conf and re-applies passwords on the nudge.
+	poke("samba")
+	return share{Name: name, UID: strconv.Itoa(uid), Password: password}, nil
+}
+
+// -------------------------------------------------------- the invitations ---
+
+// Only a holder of the code can read the password back out.
+func sealPassword(code, password string) (string, error) {
+	iv := make([]byte, 12)
+	if _, err := rand.Read(iv); err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(keyOf(code))
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nil, iv, []byte(password), nil)
+	body, tag := sealed[:len(sealed)-gcm.Overhead()], sealed[len(sealed)-gcm.Overhead():]
+	return strings.Join([]string{hex.EncodeToString(iv), hex.EncodeToString(tag),
+		hex.EncodeToString(body)}, "."), nil
 }
 
 // Pending invitations. Only the hash is kept, so a code cannot be read back.
-function readEnrollments() {
-  try {
-    const list = JSON.parse(fs.readFileSync(ENROLL_FILE, 'utf8'));
-    return Array.isArray(list) ? list.filter((e) => e && typeof e.hash === 'string') : [];
-  } catch {
-    return [];
-  }
+func readEnrollments() []invitation {
+	raw, err := os.ReadFile(enrollFile)
+	if err != nil {
+		return nil
+	}
+	var list []invitation
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil
+	}
+	out := list[:0]
+	for _, e := range list {
+		if e.Hash != "" {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // In place: a single file bind mount would not survive a rename.
-function writeEnrollments(list) {
-  const now = Date.now();
-  fs.writeFileSync(
-    ENROLL_FILE,
-    JSON.stringify(list.filter((e) => !e.expires || e.expires > now), null, 1) + '\n',
-  );
+func writeEnrollments(list []invitation) error {
+	now := time.Now().UnixMilli()
+	kept := []invitation{}
+	for _, e := range list {
+		if e.Expires == 0 || e.Expires > now {
+			kept = append(kept, e)
+		}
+	}
+	body, err := json.MarshalIndent(kept, "", " ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(enrollFile, append(body, '\n'), 0o640)
+}
+
+func issueInvite(name, password string, replacement bool) error {
+	code := randomHex(16)
+	sealed, err := sealPassword(code, password)
+	if err != nil {
+		return err
+	}
+	expires := time.Now().Add(enrollTTL).UnixMilli()
+	// One outstanding invitation per share; a new one supersedes the old.
+	list := []invitation{}
+	for _, e := range readEnrollments() {
+		if e.User != name {
+			list = append(list, e)
+		}
+	}
+	list = append(list, invitation{Hash: idOf(code), User: name, Sealed: sealed, Expires: expires})
+	if err := writeEnrollments(list); err != nil {
+		return err
+	}
+	kind := "new"
+	if replacement {
+		kind = "replacement"
+	}
+	announce(name, password, code, expires, kind)
+	logf("%s invitation for %s", kind, name)
+	return nil
+}
+
+// invite code is empty when the admin asked for a share without one.
+func announce(name, password, code string, expires int64, kind string) {
+	lastShown = &shown{
+		Name: name, Password: password, Kind: kind, Code: code, Expires: expires,
+		Server: env("SERVER_ADDRESS", "<server address>"), Pin: serverFingerprint(),
+	}
 }
 
 // ------------------------------------------------------- trusting a Mac -----
 
-// A "#fez user=alice added=2026-09-10" line is kept above each cert
-const ANNOTATION = /^#fez\s+(.*)$/;
-
-function annotate(user, added) {
-  return `#fez user=${user} added=${added || new Date().toISOString().slice(0, 10)}\n`;
+// A "#fez user=alice added=2026-09-10" line is kept above each cert.
+func annotate(user, added string) string {
+	if added == "" {
+		added = time.Now().UTC().Format("2006-01-02")
+	}
+	return fmt.Sprintf("#fez user=%s added=%s\n", user, added)
 }
 
 // Pairs each cert with the annotation above it. Ones without are still
 // returned, so a hand-edited bundle shows up rather than vanishing.
-function readTrustedCerts() {
-  let text;
-  try {
-    text = fs.readFileSync(CLIENT_CERTS, 'utf8');
-  } catch {
-    return [];
-  }
+func readTrustedCerts() []trustedCert {
+	raw, err := os.ReadFile(clientCerts)
+	if err != nil {
+		return nil
+	}
+	var out []trustedCert
+	var pendingUser, pendingAdded string
+	var block []string
+	inBlock := false
 
-  const out = [];
-  let pending = null;
-  let block = null;
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !inBlock {
+			if note := annotation.FindStringSubmatch(line); note != nil {
+				pendingUser, pendingAdded = "", ""
+				for _, pair := range strings.Fields(note[1]) {
+					k, v, _ := strings.Cut(pair, "=")
+					switch k {
+					case "user":
+						pendingUser = v
+					case "added":
+						pendingAdded = v
+					}
+				}
+				continue
+			}
+			if strings.HasPrefix(line, "-----BEGIN CERTIFICATE-----") {
+				block, inBlock = []string{line}, true
+			}
+			continue
+		}
+		block = append(block, line)
+		if !strings.HasPrefix(line, "-----END CERTIFICATE-----") {
+			continue
+		}
+		body := strings.Join(block, "\n") + "\n"
+		inBlock = false
+		user, added := pendingUser, pendingAdded
+		pendingUser, pendingAdded = "", ""
 
-  for (const line of text.split('\n')) {
-    if (block === null) {
-      const note = line.match(ANNOTATION);
-      if (note) {
-        const fields = {};
-        for (const pair of note[1].trim().split(/\s+/)) {
-          const [k, v] = pair.split('=');
-          if (k) fields[k] = v || '';
-        }
-        pending = fields;
-        continue;
-      }
-      if (line.startsWith('-----BEGIN CERTIFICATE-----')) block = [line];
-      continue;
-    }
-
-    block.push(line);
-    if (!line.startsWith('-----END CERTIFICATE-----')) continue;
-
-    const pem = block.join('\n') + '\n';
-    block = null;
-    const owner = pending;
-    pending = null;
-
-    try {
-      const cert = new crypto.X509Certificate(pem);
-      out.push({
-        pem,
-        user: (owner && owner.user) || null,
-        added: (owner && owner.added) || null,
-        fingerprint: cert.fingerprint256,
-        sha1: cert.fingerprint.replace(/:/g, '').toLowerCase(),
-        expires: cert.validTo,
-      });
-    } catch {
-      log('ignoring an unparseable block in the trusted bundle');
-    }
-  }
-
-  return out;
+		der, _ := pem.Decode([]byte(body))
+		if der == nil {
+			logf("ignoring an unparseable block in the trusted bundle")
+			continue
+		}
+		parsed, err := x509.ParseCertificate(der.Bytes)
+		if err != nil {
+			logf("ignoring an unparseable block in the trusted bundle")
+			continue
+		}
+		out = append(out, trustedCert{
+			PEM: body, User: user, Added: added,
+			Fingerprint: fingerprint(der.Bytes), Expires: parsed.NotAfter,
+		})
+	}
+	return out
 }
 
-function certificateAlreadyTrusted(pem) {
-  const incoming = new crypto.X509Certificate(pem).fingerprint256;
-  return readTrustedCerts().some((c) => c.fingerprint === incoming);
+func certificateAlreadyTrusted(fp string) bool {
+	for _, c := range readTrustedCerts() {
+		if c.Fingerprint == fp {
+			return true
+		}
+	}
+	return false
 }
 
-// Rewrites the bundle without that cert (in-place since bind-mounted)
-function revokeCertificate(fingerprint) {
-  const kept = [];
-  let removed = null;
-
-  for (const entry of readTrustedCerts()) {
-    if (entry.fingerprint === fingerprint) {
-      removed = entry;
-      continue;
-    }
-    kept.push((entry.user ? annotate(entry.user, entry.added) : '') + entry.pem);
-  }
-
-  if (!removed) throw new Error('that certificate is no longer in the bundle');
-
-  fs.writeFileSync(CLIENT_CERTS, kept.join(''));
-  try {
-    fs.chmodSync(CLIENT_CERTS, 0o644);
-  } catch {}
-  log('revoked certificate', removed.sha1, 'for', removed.user || 'unattributed');
-  return removed;
+// Rewrites the bundle without that cert (in place, since it is bind mounted).
+func revokeCertificate(fp string) error {
+	var kept strings.Builder
+	var removed *trustedCert
+	for _, entry := range readTrustedCerts() {
+		if entry.Fingerprint == fp {
+			e := entry
+			removed = &e
+			continue
+		}
+		if entry.User != "" {
+			kept.WriteString(annotate(entry.User, entry.Added))
+		}
+		kept.WriteString(entry.PEM)
+	}
+	if removed == nil {
+		return fmt.Errorf("that certificate is no longer in the bundle")
+	}
+	if err := os.WriteFile(clientCerts, []byte(kept.String()), 0o644); err != nil {
+		return err
+	}
+	who := removed.User
+	if who == "" {
+		who = "unattributed"
+	}
+	logf("revoked certificate %.16s for %s", removed.Fingerprint, who)
+	return nil
 }
+
+func applyEnrollment(event enrollment) {
+	adminMu.Lock()
+	defer adminMu.Unlock()
+
+	der, _ := pem.Decode([]byte(event.Cert))
+	if der == nil {
+		logf("ignoring enrollment with an unparseable certificate")
+		return
+	}
+	if _, err := x509.ParseCertificate(der.Bytes); err != nil {
+		logf("ignoring enrollment with an unparseable certificate")
+		return
+	}
+	if !userPattern.MatchString(event.User) {
+		logf("ignoring enrollment with a suspicious user name")
+		return
+	}
+
+	var invite *invitation
+	for _, e := range readEnrollments() {
+		if e.Hash == idOf(event.Code) {
+			v := e
+			invite = &v
+			break
+		}
+	}
+	if invite == nil {
+		logf("ignoring enrollment: no outstanding invitation for that code")
+		return
+	}
+	if invite.User != event.User {
+		logf("ignoring enrollment: code belongs to %s not %s", invite.User, event.User)
+		return
+	}
+
+	fp := fingerprint(der.Bytes)
+	if certificateAlreadyTrusted(fp) {
+		logf("certificate for %s is already trusted", event.User)
+	} else {
+		f, err := os.OpenFile(clientCerts, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644)
+		if err != nil {
+			logf("cannot append to the trusted bundle: %v", err)
+			return
+		}
+		_, err = f.WriteString(annotate(event.User, "") + strings.TrimSpace(event.Cert) + "\n")
+		f.Close()
+		if err != nil {
+			logf("cannot append to the trusted bundle: %v", err)
+			return
+		}
+		os.Chmod(clientCerts, 0o644)
+		logf("trusted certificate for %s %.16s", event.User, fp)
+	}
+
+	// Spending it here, not in the enroll handler, is what makes a code single use.
+	list := []invitation{}
+	for _, e := range readEnrollments() {
+		if e.Hash != invite.Hash {
+			list = append(list, e)
+		}
+	}
+	if err := writeEnrollments(list); err != nil {
+		logf("cannot rewrite the invitations: %v", err)
+	}
+}
+
+// ------------------------------------------------------------- signalling ---
 
 // Each container watches its own fifo, so no signal crosses a boundary.
 // Non-blocking: with nothing reading, the open fails at once instead of hanging.
-function poke(name) {
-  if (!SIGNAL_PROCESSES) return null;
-  let fd;
-  try {
-    fd = fs.openSync(path.join(SIGNAL_DIR, name),
-      fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
-  } catch (err) {
-    log('could not signal', name + ':', err.code || err.message);
-    return err.code === 'ENXIO' ? `nothing is watching the ${name} fifo` : err.message;
-  }
-  try {
-    fs.writeSync(fd, 'go\n');
-    log('poked', name);
-  } finally {
-    fs.closeSync(fd);
-  }
-  return null;
+func poke(name string) {
+	if !signalProcs {
+		return
+	}
+	fd, err := syscall.Open(filepath.Join(signalDir, name),
+		syscall.O_WRONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		logf("could not signal %s: %v", name, err)
+		return
+	}
+	syscall.Write(fd, []byte("go\n"))
+	syscall.Close(fd)
+	logf("poked %s", name)
 }
 
 // Opening without writing delivers nothing, so this only reports liveness.
-function listening(name) {
-  if (!SIGNAL_PROCESSES) return true;
-  try {
-    fs.closeSync(fs.openSync(path.join(SIGNAL_DIR, name),
-      fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
-    return true;
-  } catch {
-    return false;
-  }
+func listening(name string) bool {
+	if !signalProcs {
+		return true
+	}
+	fd, err := syscall.Open(filepath.Join(signalDir, name),
+		syscall.O_WRONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	syscall.Close(fd)
+	return true
 }
 
+// ------------------------------------------------------------------ logs ----
+
 // Which container holds each log, by the hostname compose gave it.
-const LOG_SOURCES = {
-  fez: 'fez',
-  samba: 'samba',
-};
+var logSources = []struct{ label, hostname string }{
+	{"fez", "fez"},
+	{"samba", "samba"},
+}
+
+func logHostname(label string) (string, bool) {
+	for _, s := range logSources {
+		if s.label == label {
+			return s.hostname, true
+		}
+	}
+	return "", false
+}
 
 // Ids change on every recreate, so resolve by hostname from docker's own dir.
-function containerIdFor(hostname) {
-  let best = null;
-  let newest = -1;
-  let ids = [];
-  try {
-    ids = fs.readdirSync(DOCKER_LOGS);
-  } catch {
-    return null;
-  }
-  for (const id of ids) {
-    if (!/^[0-9a-f]{64}$/.test(id)) continue;
-    try {
-      const host = fs.readFileSync(path.join(DOCKER_LOGS, id, 'hostname'), 'utf8');
-      if (host.trim() !== hostname) continue;
-      // A replaced but unremoved container leaves a stale dir; newest wins.
-      const when = fs.statSync(path.join(DOCKER_LOGS, id, `${id}-json.log`)).mtimeMs;
-      if (when > newest) {
-        newest = when;
-        best = id;
-      }
-    } catch {
-      // dirs linger for containers we cannot read; skip them
-    }
-  }
-  return best;
+func containerIDFor(hostname string) string {
+	entries, err := os.ReadDir(dockerLogs)
+	if err != nil {
+		return ""
+	}
+	best, newest := "", time.Time{}
+	idPattern := regexp.MustCompile(`^[0-9a-f]{64}$`)
+	for _, e := range entries {
+		id := e.Name()
+		if !idPattern.MatchString(id) {
+			continue
+		}
+		host, err := os.ReadFile(filepath.Join(dockerLogs, id, "hostname"))
+		if err != nil || strings.TrimSpace(string(host)) != hostname {
+			continue
+		}
+		// A replaced but unremoved container leaves a stale dir; newest wins.
+		info, err := os.Stat(filepath.Join(dockerLogs, id, id+"-json.log"))
+		if err != nil {
+			continue
+		}
+		if info.ModTime().After(newest) {
+			best, newest = id, info.ModTime()
+		}
+	}
+	return best
 }
 
 // Tail of the live log; a line that will not parse is printed as it is.
-function tailLog(id) {
-  const fd = fs.openSync(path.join(DOCKER_LOGS, id, `${id}-json.log`), 'r');
-  try {
-    const size = fs.fstatSync(fd).size;
-    const from = Math.max(0, size - LOG_TAIL);
-    const buf = Buffer.alloc(size - from);
-    fs.readSync(fd, buf, 0, buf.length, from);
-    const lines = buf.toString('utf8').split('\n');
-    if (from > 0) lines.shift();
-    return lines.map((line) => {
-      if (!line) return '';
-      try {
-        const entry = JSON.parse(line);
-        return typeof entry.log === 'string' ? entry.log : `${line}\n`;
-      } catch {
-        return `${line}\n`;
-      }
-    }).join('');
-  } finally {
-    fs.closeSync(fd);
-  }
+func tailLog(id string) (string, error) {
+	path := filepath.Join(dockerLogs, id, id+"-json.log")
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	from := info.Size() - logTail
+	if from < 0 {
+		from = 0
+	}
+	if _, err := f.Seek(from, io.SeekStart); err != nil {
+		return "", err
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return "", err
+	}
+	lines := strings.Split(string(raw), "\n")
+	if from > 0 && len(lines) > 0 {
+		lines = lines[1:] // a partial first line, cut by the seek
+	}
+	var out strings.Builder
+	for _, line := range lines {
+		if line == "" {
+			continue
+		}
+		var entry struct {
+			Log string `json:"log"`
+		}
+		if err := json.Unmarshal([]byte(line), &entry); err != nil || entry.Log == "" {
+			out.WriteString(line + "\n")
+			continue
+		}
+		out.WriteString(entry.Log)
+	}
+	return out.String(), nil
 }
 
-function applyEnrollment(event) {
-  let cert;
-  try {
-    cert = new crypto.X509Certificate(event.cert);
-  } catch {
-    log('ignoring enrollment with an unparseable certificate');
-    return;
-  }
+// ------------------------------------------------------------- installer ----
 
-  if (!USER_PATTERN.test(event.user || '')) {
-    log('ignoring enrollment with a suspicious user name');
-    return;
-  }
+// SHA-256 of the server certificate, for pinning an install against a MITM.
+var (
+	pinOnce sync.Once
+	pinned  string
+)
 
-  const invite = readEnrollments().find((e) => e.hash === idOf(event.code || ''));
-  if (!invite) {
-    log('ignoring enrollment: no outstanding invitation for that code');
-    return;
-  }
-  if (invite.user !== event.user) {
-    log('ignoring enrollment: code belongs to', invite.user, 'not', event.user);
-    return;
-  }
+func serverFingerprint() string {
+	pinOnce.Do(func() {
+		raw, err := os.ReadFile(serverCert)
+		if err != nil {
+			logf("could not read %s: %v", serverCert, err)
+			return
+		}
+		block, _ := pem.Decode(raw)
+		if block == nil {
+			logf("could not parse %s", serverCert)
+			return
+		}
+		pinned = fingerprint(block.Bytes)
+	})
+	return pinned
+}
 
-  if (certificateAlreadyTrusted(event.cert)) {
-    log('certificate for', event.user, 'is already trusted');
-  } else {
-    fs.appendFileSync(CLIENT_CERTS, annotate(event.user) + cert.toString().trim() + '\n');
-    try {
-      fs.chmodSync(CLIENT_CERTS, 0o644);
-    } catch {}
-    log('trusted certificate for', event.user,
-        cert.fingerprint.replace(/:/g, '').toLowerCase());
-  }
+// Goes into a double-quoted shell string, so refuse anything but a host.
+func serverAddress() string {
+	addr := os.Getenv("SERVER_ADDRESS")
+	if addr != "" && !hostPattern.MatchString(addr) {
+		logf("warning: SERVER_ADDRESS is not a hostname or address, not baking it in")
+		return ""
+	}
+	return addr
+}
 
-  // Spending it here, not in enroll-queue, is what makes a code single use.
-  writeEnrollments(readEnrollments().filter((e) => e.hash !== invite.hash));
+// Fills in the installer's own defaults, so the copy we hand out needs no
+// arguments. Defaults only: a flag on the command line still wins.
+func bakeInstaller(body []byte, code string) []byte {
+	text := string(body)
+	for _, pair := range []struct{ name, value string }{
+		{"SSH_HOST", serverAddress()},
+		{"EXPECTED_FINGERPRINT", serverFingerprint()},
+		{"SNI_PREFIX", sniPrefix},
+		{"ENROLL_CODE", code},
+	} {
+		if pair.value == "" {
+			continue
+		}
+		line := regexp.MustCompile(`(?m)^` + pair.name + `=""$`)
+		if !line.MatchString(text) {
+			logf("warning: no %s line to bake in %s", pair.name, installer)
+			continue
+		}
+		text = line.ReplaceAllLiteralString(text, pair.name+`="`+pair.value+`"`)
+	}
+	return []byte(text)
 }
 
 // ------------------------------------------------------------------- ui -----
 
-const LOGO = `<svg class="logo" viewBox="0 0 24 24" fill="none" stroke-width="1.7"
+const logo = `<svg class="logo" viewBox="0 0 24 24" fill="none" stroke-width="1.7"
   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="cloud"
   d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/><circle class="clock" cx="11.5"
-  cy="14.4" r="3.2"/><path class="clock" d="M11.5 12.8v1.6l1.4.9"/></svg>`;
+  cy="14.4" r="3.2"/><path class="clock" d="M11.5 12.8v1.6l1.4.9"/></svg>`
 
-const STYLE = `
+func esc(v string) string { return html.EscapeString(v) }
+
+func pageHTML(body string) string {
+	return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fez admin</title><style>` + style + `</style></head><body><div class="wrap">
+<header><h1>` + logo + `fez admin</h1></header>
+` + body + `
+</div></body></html>`
+}
+
+func day(ms int64) string { return time.UnixMilli(ms).UTC().Format("2006-01-02") }
+
+func renderHome(errMsg string) string {
+	shares := readShares()
+	var b strings.Builder
+
+	// Shown once, then dismissed: the code is never stored in the clear.
+	if lastShown != nil {
+		who := esc(lastShown.Name)
+		heading := "created " + who
+		switch {
+		case lastShown.Kind == "password":
+			heading = "password for " + who
+		case lastShown.Kind == "replacement":
+			heading = "replacement invitation for " + who
+		case lastShown.Code != "":
+			heading = "send this to " + who
+		}
+		var body string
+		switch {
+		case lastShown.Code != "":
+			note := ""
+			if lastShown.Kind == "replacement" {
+				note = `<p class="muted">Remember to revoke any old client certificates under <strong>allowed clients</strong>.</p>`
+			}
+			pin := ""
+			if lastShown.Pin != "" {
+				pin = " \\\n  --fingerprint " + esc(lastShown.Pin)
+			}
+			sni := ""
+			if sniPrefix != "" {
+				sni = " \\\n  --sni-prefix " + esc(sniPrefix)
+			}
+			body = `<p><a href="/install.sh?invite=` + esc(idOf(lastShown.Code)) + `" download>download
+      ` + who + `'s install.sh</a> and send it over. The server address, the certificate
+      fingerprint and the invitation are embedded in it.</p>
+      ` + note + `
+      <p>To use it, run:</p>
+      <pre>bash ~/Downloads/install.sh</pre>
+      <p class="muted">The invitation works only once, and expires on
+      ` + day(lastShown.Expires) + `. With a copy of
+      install.sh from anywhere else, the command is:</p>
+      <pre>bash ~/Downloads/install.sh --server ` + esc(lastShown.Server) +
+				` --enroll ` + esc(lastShown.Code) + pin + sni + `</pre>`
+		case lastShown.Kind == "password":
+			body = `<pre>Share password: ` + esc(lastShown.Password) + `</pre>
+      <p class="muted">Type this into Finder when mounting the share.`
+		default:
+			body = `<pre>Share password: ` + esc(lastShown.Password) + `</pre>
+      <p class="muted">No enroll code was generated, so only an existing client can
+      connect to this share. Use <strong>new invitation</strong> on its row when you are
+      ready to hand it out.`
+		}
+		b.WriteString(`<div class="banner">
+      <a class="close" href="/?dismiss=1" title="dismiss" aria-label="dismiss">&times;</a>
+      <h3>` + heading + `</h3>
+      ` + body + `</p></div>`)
+	}
+
+	if errMsg != "" {
+		b.WriteString(`<div class="banner err"><h3>that did not work</h3><p>` +
+			esc(errMsg) + `</p></div>`)
+	}
+
+	// A dead watcher means reloads silently stop, so say so up front.
+	if !listening("samba") {
+		b.WriteString(`<div class="banner err"><h3>reloads are not getting through</h3>
+       <p>Nothing is watching the samba fifo, so share changes made here will
+       not reach it.</p></div>`)
+	}
+
+	b.WriteString("\n<h2>shares</h2>\n")
+	if len(shares) == 0 {
+		b.WriteString(`<p class="muted">no shares yet</p>`)
+	} else {
+		b.WriteString(`<table><tr><th>share</th><th>user</th><th>uid</th><th>quota</th><th>used</th><th></th></tr>`)
+		for _, s := range shares {
+			quota := s.Quota
+			if quota == "" {
+				quota = "none"
+			}
+			b.WriteString(`<tr>
+      <td>` + esc(s.Name) + `</td>
+      <td>` + esc(s.User) + `</td>
+      <td>` + esc(s.UID) + `</td>
+      <td>` + esc(quota) + `</td>
+      <td>` + humanSize(diskUsage(s.Name)) + `</td>
+      <td><form method="POST" action="/invite" class="inline">
+        <input type="hidden" name="name" value="` + esc(s.Name) + `">
+        <button type="submit" class="linkish">new invitation</button>
+      </form>
+      <form method="POST" action="/password" class="inline">
+        <input type="hidden" name="name" value="` + esc(s.Name) + `">
+        <button type="submit" class="linkish">show password</button>
+      </form></td>
+    </tr>`)
+		}
+		b.WriteString(`</table>`)
+	}
+
+	// Grouped by owner, so revoking a lost Mac means finding the person.
+	if trusted := readTrustedCerts(); len(trusted) > 0 {
+		b.WriteString(`<h2>allowed clients</h2><table>
+    <tr><th>name</th><th>added</th><th>expires</th><th>fingerprint</th><th></th></tr>`)
+		for _, c := range trusted {
+			user := `<span class="muted">unattributed</span>`
+			if c.User != "" {
+				user = esc(c.User)
+			}
+			added := `<span class="muted">unknown</span>`
+			if c.Added != "" {
+				added = esc(c.Added)
+			}
+			b.WriteString(`<tr>
+      <td>` + user + `</td>
+      <td>` + added + `</td>
+      <td>` + c.Expires.UTC().Format("2006-01-02") + `</td>
+      <td class="fp">` + esc(c.Fingerprint) + `</td>
+      <td><form method="POST" action="/revoke" class="inline">
+        <input type="hidden" name="fingerprint" value="` + esc(c.Fingerprint) + `">
+        <button type="submit" class="linkish danger">revoke</button>
+      </form></td>
+    </tr>`)
+		}
+		b.WriteString(`</table>`)
+	}
+
+	// No code column: only its hash is stored, so it is shown once and not again.
+	if waiting := readEnrollments(); len(waiting) > 0 {
+		b.WriteString(`<h2>waiting to enroll</h2><table>
+      <tr><th>share</th><th>expires</th><th></th></tr>`)
+		for _, e := range waiting {
+			b.WriteString(`<tr>
+        <td>` + esc(e.User) + `</td>
+        <td>` + day(e.Expires) + `</td>
+        <td><form method="POST" action="/cancel" class="inline">
+          <input type="hidden" name="hash" value="` + esc(e.Hash) + `">
+          <button type="submit" class="linkish danger">cancel</button>
+        </form></td></tr>`)
+		}
+		b.WriteString(`</table>`)
+	}
+
+	b.WriteString(`
+<h2>add a share</h2>
+<form method="POST" action="/users">
+  <label for="name">name (lowercase letters, digits and dashes)</label>
+  <input id="name" name="name" required pattern="[a-z0-9][a-z0-9-]*" autocomplete="off">
+  <label for="quota">quota, optional (for example 500 G, or 1 T)</label>
+  <input id="quota" name="quota" placeholder="leave empty for no limit" autocomplete="off">
+  <label class="check"><input type="checkbox" name="invite" value="1" checked>
+    generate enroll code</label>
+  <button type="submit">add share</button>
+</form>
+
+<h2>view logs</h2>
+<p class="muted">
+`)
+	links := make([]string, 0, len(logSources))
+	for _, s := range logSources {
+		links = append(links, `<a href="/logs/`+s.label+`">`+s.label+`</a>`)
+	}
+	b.WriteString(strings.Join(links, " &middot; "))
+	b.WriteString(`
+</p>
+
+<h2>disable admin interface</h2>
+<p class="muted">To disable the local admin interface on <code>http://127.0.0.2:8080</code>:</p>
+<pre>sudo launchctl bootout system/` + adminLabel + `
+sudo launchctl disable system/` + adminLabel + `</pre>
+`)
+	return pageHTML(b.String())
+}
+
+// --------------------------------------------------------------- routing ---
+
+// No DNS rebinding.
+func hostAllowed(r *http.Request) bool {
+	raw := r.Host
+	host := raw
+	if strings.HasPrefix(raw, "[") {
+		if i := strings.LastIndex(raw, "]"); i >= 0 {
+			host = raw[:i+1]
+		}
+	} else if i := strings.LastIndexByte(raw, ':'); i >= 0 {
+		host = raw[:i]
+	}
+	return loopbackHost.MatchString(host)
+}
+
+// CSRF: posting here blind is enough to create shares or revoke a Mac. Browsers
+// always send Origin cross-origin, so a mismatch is a no. Missing means curl.
+func originAllowed(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return loopbackHost.MatchString(u.Hostname())
+}
+
+// Each returns the message to show, or "" when it worked.
+func handlePost(path string, form url.Values) error {
+	switch path {
+	case "/revoke":
+		fp := strings.TrimSpace(form.Get("fingerprint"))
+		if !hashPattern.MatchString(fp) {
+			return fmt.Errorf("that is not a fingerprint")
+		}
+		return revokeCertificate(fp)
+
+	case "/cancel":
+		hash := strings.TrimSpace(form.Get("hash"))
+		if !hashPattern.MatchString(hash) {
+			return fmt.Errorf("that is not an invitation")
+		}
+		list := readEnrollments()
+		kept, who := []invitation{}, ""
+		for _, e := range list {
+			if e.Hash == hash {
+				who = e.User
+				continue
+			}
+			kept = append(kept, e)
+		}
+		if who == "" {
+			return fmt.Errorf("that invitation is already gone")
+		}
+		if err := writeEnrollments(kept); err != nil {
+			return err
+		}
+		logf("cancelled invitation for %s", who)
+		return nil
+
+	// Reads a share password back out, for when someone has lost theirs.
+	case "/password":
+		name := strings.TrimSpace(form.Get("name"))
+		if !userPattern.MatchString(name) {
+			return fmt.Errorf("that is not a share name")
+		}
+		s, ok := findShare(name)
+		if !ok {
+			return fmt.Errorf("there is no share called %q", name)
+		}
+		if s.Password == "" {
+			return fmt.Errorf("no PASSWORD= in %s.conf", name)
+		}
+		announce(name, s.Password, "", 0, "password")
+		return nil
+
+	case "/invite":
+		name := strings.TrimSpace(form.Get("name"))
+		if !userPattern.MatchString(name) {
+			return fmt.Errorf("that is not a share name")
+		}
+		s, ok := findShare(name)
+		if !ok {
+			return fmt.Errorf("there is no share called %q", name)
+		}
+		if s.Password == "" {
+			return fmt.Errorf("no PASSWORD= in %s.conf, so there is nothing to send", name)
+		}
+		return issueInvite(name, s.Password, true)
+
+	case "/users":
+		name := strings.TrimSpace(form.Get("name"))
+		quota := strings.TrimSpace(form.Get("quota"))
+		if !userPattern.MatchString(name) {
+			return fmt.Errorf("name is lowercase letters, digits and dashes")
+		}
+		if quota != "" && !quotaPattern.MatchString(quota) {
+			return fmt.Errorf("quota looks like \"500 G\" or \"1 T\", or empty")
+		}
+		s, err := createShare(name, quota)
+		if err != nil {
+			return err
+		}
+		// Checkboxes only submit when ticked, so absence means they unticked it.
+		if form.Get("invite") != "" {
+			return issueInvite(name, s.Password, false)
+		}
+		announce(name, s.Password, "", 0, "new")
+		return nil
+	}
+	return nil
+}
+
+func isPost(path string) bool {
+	switch path {
+	case "/revoke", "/cancel", "/password", "/invite", "/users":
+		return true
+	}
+	return false
+}
+
+func adminHandler(w http.ResponseWriter, r *http.Request) {
+	send := func(status int, contentType, body string) {
+		w.Header().Set("content-type", contentType)
+		w.Header().Set("cache-control", "no-store")
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}
+
+	if !hostAllowed(r) {
+		logf("refused host %q", r.Host)
+		send(http.StatusForbidden, "text/plain", "reach this page at 127.0.0.2, not by name\n")
+		return
+	}
+	if r.Method != http.MethodGet && !originAllowed(r) {
+		logf("refused cross origin request from %q", r.Header.Get("Origin"))
+		send(http.StatusForbidden, "text/plain", "cross origin requests are not accepted\n")
+		return
+	}
+
+	adminMu.Lock()
+	defer adminMu.Unlock()
+
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/":
+		if r.URL.Query().Get("dismiss") != "" {
+			lastShown = nil
+		}
+		send(http.StatusOK, "text/html; charset=utf-8", renderHome(""))
+
+	// The copy the installer left on the server, so the admin can send both
+	// halves: the script and the line to run it with.
+	case r.Method == http.MethodGet && r.URL.Path == "/install.sh":
+		body, err := os.ReadFile(installer)
+		if err != nil {
+			send(http.StatusNotFound, "text/plain", "no installer on this server\n")
+			return
+		}
+		if len(body) == 0 {
+			send(http.StatusNotFound, "text/plain", "the installer copy is empty\n")
+			return
+		}
+		// The plaintext code is never stored, only held for the open banner, so
+		// a pre-filled installer exists for that one invitation and no other.
+		code := ""
+		if want := r.URL.Query().Get("invite"); want != "" {
+			if lastShown == nil || lastShown.Code == "" || idOf(lastShown.Code) != want {
+				send(http.StatusNotFound, "text/plain",
+					"that invitation is no longer open; issue a new one\n")
+				return
+			}
+			open := false
+			for _, e := range readEnrollments() {
+				if e.Hash == want {
+					open = true
+				}
+			}
+			if !open {
+				send(http.StatusNotFound, "text/plain",
+					"that invitation has been used or cancelled\n")
+				return
+			}
+			code = lastShown.Code
+		}
+		baked := bakeInstaller(body, code)
+		w.Header().Set("content-type", "text/x-shellscript")
+		w.Header().Set("content-disposition", `attachment; filename="install.sh"`)
+		w.Header().Set("content-length", strconv.Itoa(len(baked)))
+		w.Header().Set("cache-control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		w.Write(baked)
+
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/logs/"):
+		label := strings.TrimPrefix(r.URL.Path, "/logs/")
+		hostname, ok := logHostname(label)
+		if !ok {
+			send(http.StatusNotFound, "text/plain", "no such log\n")
+			return
+		}
+		id := containerIDFor(hostname)
+		if id == "" {
+			send(http.StatusServiceUnavailable, "text/plain",
+				fmt.Sprintf("no running %s container found\n", label))
+			return
+		}
+		body, err := tailLog(id)
+		if err != nil {
+			send(http.StatusServiceUnavailable, "text/plain",
+				fmt.Sprintf("could not read the %s log: %v\n", label, err))
+			return
+		}
+		if body == "" {
+			body = "(the log is empty)\n"
+		}
+		send(http.StatusOK, "text/plain; charset=utf-8", body)
+
+	case r.Method == http.MethodPost && isPost(r.URL.Path):
+		r.Body = http.MaxBytesReader(w, r.Body, maxForm)
+		if err := r.ParseForm(); err != nil {
+			send(http.StatusBadRequest, "text/plain", "could not read the form\n")
+			return
+		}
+		if err := handlePost(r.URL.Path, r.PostForm); err != nil {
+			send(http.StatusBadRequest, "text/html; charset=utf-8", renderHome(err.Error()))
+			return
+		}
+		w.Header().Set("location", "/")
+		w.WriteHeader(http.StatusSeeOther)
+
+	default:
+		send(http.StatusNotFound, "text/plain", "not found\n")
+	}
+}
+ADMINGO
+cat > /etc/fez/build/style.go <<'STYLEGO'
+package main
+
+// The admin pages are the only html, so one stylesheet, inlined.
+const style = `
 :root {
   --bg:#ffffff; --panel:#f6f7f9; --ink:#1f2933; --bright:#0b1f33;
   --muted:#5a6673; --line:#d3d9e0; --accent:#0b3d6b; --gold:#8a6a1f;
@@ -1345,403 +2272,9 @@ button.linkish { font:inherit; font-size:.86rem; margin:0; padding:0; background
 button.linkish:hover { background:none; color:var(--bright); }
 button.linkish.danger { color:var(--warn); }
 button.linkish.danger:hover { color:#5e1f1f; }
-`;
-
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, (c) =>
-    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
-
-function page(body) {
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>fez admin</title><style>${STYLE}</style></head><body><div class="wrap">
-<header><h1>${LOGO}fez admin</h1></header>
-${body}
-</div></body></html>`;
-}
-
-async function renderHome(error) {
-  const shares = readShares();
-  const usage = await Promise.all(shares.map((s) => diskUsage(s.name)));
-
-  // No code column: only its hash is stored, so it is shown once and not again.
-  let pendingRows = '';
-  const waiting = readEnrollments();
-  if (waiting.length) {
-    pendingRows = `<h2>waiting to enroll</h2><table>
-      <tr><th>share</th><th>expires</th><th></th></tr>${waiting.map((e) => `<tr>
-        <td>${escapeHtml(e.user)}</td>
-        <td>${new Date(e.expires).toISOString().slice(0, 10)}</td>
-        <td><form method="POST" action="/cancel" class="inline">
-          <input type="hidden" name="hash" value="${escapeHtml(e.hash)}">
-          <button type="submit" class="linkish danger">cancel</button>
-        </form></td></tr>`).join('')}</table>`;
-  }
-
-  const trusted = readTrustedCerts();
-  const rows = shares.map((share, i) => `<tr>
-      <td>${escapeHtml(share.name)}</td>
-      <td>${escapeHtml(share.user)}</td>
-      <td>${escapeHtml(share.uid)}</td>
-      <td>${escapeHtml(share.quota || 'none')}</td>
-      <td>${humanSize(usage[i])}</td>
-      <td><form method="POST" action="/invite" class="inline">
-        <input type="hidden" name="name" value="${escapeHtml(share.name)}">
-        <button type="submit" class="linkish">new invitation</button>
-      </form>
-      <form method="POST" action="/password" class="inline">
-        <input type="hidden" name="name" value="${escapeHtml(share.name)}">
-        <button type="submit" class="linkish">show password</button>
-      </form></td>
-    </tr>`).join('');
-
-  // Grouped by owner, so revoking a lost Mac means finding the person.
-  const certSection = trusted.length ? `<h2>allowed clients</h2><table>
-    <tr><th>name</th><th>added</th><th>expires</th><th>fingerprint</th><th></th></tr>
-    ${trusted.map((c) => `<tr>
-      <td>${c.user ? escapeHtml(c.user) : '<span class="muted">unattributed</span>'}</td>
-      <td>${c.added ? escapeHtml(c.added) : '<span class="muted">unknown</span>'}</td>
-      <td>${escapeHtml(new Date(c.expires).toISOString().slice(0, 10))}</td>
-      <td class="fp">${escapeHtml(c.sha1)}</td>
-      <td><form method="POST" action="/revoke" class="inline">
-        <input type="hidden" name="fingerprint" value="${escapeHtml(c.fingerprint)}">
-        <button type="submit" class="linkish danger">revoke</button>
-      </form></td>
-    </tr>`).join('')}</table>`
-    : '';
-
-  let banner = '';
-  if (lastInvite) {
-    const who = escapeHtml(lastInvite.name);
-    const heading = lastInvite.kind === 'password' ? `password for ${who}`
-      : lastInvite.kind === 'replacement' ? `replacement invitation for ${who}`
-      : lastInvite.code ? `send this to ${who}`
-      : `created ${who}`;
-    const note = lastInvite.kind === 'replacement'
-      ? `<p class="muted">Remember to revoke any old client certificates under <strong>allowed clients</strong>.</p>`
-      : '';
-    const pin = lastInvite.pin ? ` \\\n  --fingerprint ${escapeHtml(lastInvite.pin)}` : '';
-    const sni = SNI_PREFIX ? ` \\\n  --sni-prefix ${escapeHtml(SNI_PREFIX)}` : '';
-    const body = lastInvite.code
-      ? `<p><a href="/install.sh?invite=${escapeHtml(idOf(lastInvite.code))}" download>download
-      ${who}'s install.sh</a> and send it over. The server address, the certificate
-      fingerprint and the invitation are embedded in it.</p>
-      ${note}
-      <p>To use it, run:</p>
-      <pre>bash ~/Downloads/install.sh</pre>
-      <p class="muted">The invitation works only once, and expires on
-      ${new Date(lastInvite.expiresAt).toISOString().slice(0, 10)}. With a copy of
-      install.sh from anywhere else, the command is:</p>
-      <pre>bash ~/Downloads/install.sh --server ${escapeHtml(lastInvite.server)} --enroll ${escapeHtml(lastInvite.code)}${pin}${sni}</pre>`
-      : lastInvite.kind === 'password'
-      ? `<pre>Share password: ${escapeHtml(lastInvite.password)}</pre>
-      <p class="muted">Type this into Finder when mounting the share.`
-      : `<pre>Share password: ${escapeHtml(lastInvite.password)}</pre>
-      <p class="muted">No enroll code was generated, so only an existing client can
-      connect to this share. Use <strong>new invitation</strong> on its row when you are
-      ready to hand it out.`;
-    banner = `<div class="banner">
-      <a class="close" href="/?dismiss=1" title="dismiss" aria-label="dismiss">&times;</a>
-      <h3>${heading}</h3>
-      ${body}</p></div>`;
-  }
-
-  const errorBox = error
-    ? `<div class="banner err"><h3>that did not work</h3><p>${escapeHtml(error)}</p></div>`
-    : '';
-
-  // A dead watcher means reloads silently stop, so say so up front.
-  const watchers = listening('samba')
-    ? ''
-    : `<div class="banner err"><h3>reloads are not getting through</h3>
-       <p>Nothing is watching the samba fifo, so share changes made here will
-       not reach it.</p></div>`;
-
-  return page(`${banner}${errorBox}${watchers}
-<h2>shares</h2>
-${shares.length
-    ? `<table><tr><th>share</th><th>user</th><th>uid</th><th>quota</th><th>used</th><th></th></tr>${rows}</table>`
-    : '<p class="muted">no shares yet</p>'}
-${certSection}
-${pendingRows}
-<h2>add a share</h2>
-<form method="POST" action="/users">
-  <label for="name">name (lowercase letters, digits and dashes)</label>
-  <input id="name" name="name" required pattern="[a-z0-9][a-z0-9-]*" autocomplete="off">
-  <label for="quota">quota, optional (for example 500 G, or 1 T)</label>
-  <input id="quota" name="quota" placeholder="leave empty for no limit" autocomplete="off">
-  <label class="check"><input type="checkbox" name="invite" value="1" checked>
-    generate enroll code</label>
-  <button type="submit">add share</button>
-</form>
-
-<h2>view logs</h2>
-<p class="muted">
-${Object.keys(LOG_SOURCES).map((n) => `<a href="/logs/${n}">${n}</a>`).join(' &middot; ')}
-</p>
-
-<h2>disable admin interface</h2>
-<p class="muted">To disable the local admin interface on <code>http://127.0.0.2:8080</code>:</p>
-<pre>sudo launchctl bootout system/${ADMIN_LABEL}
-sudo launchctl disable system/${ADMIN_LABEL}</pre>
-`);
-}
-
-// SHA-256 of the server certificate, for pinning an install against a MITM.
-// Cached: the certificate only changes when the server is rebuilt.
-let serverPin;
-function serverFingerprint() {
-  if (serverPin !== undefined) return serverPin;
-  try {
-    const cert = new crypto.X509Certificate(fs.readFileSync(SERVER_CERT));
-    serverPin = cert.fingerprint256.replace(/:/g, '').toLowerCase();
-  } catch (err) {
-    log('could not read', SERVER_CERT + ':', err.code || err.message);
-    serverPin = null;
-  }
-  return serverPin;
-}
-
-// Goes into a double-quoted shell string, so refuse anything but a host.
-const HOST_PATTERN = /^[A-Za-z0-9.:[\]-]+$/;
-function serverAddress() {
-  const addr = process.env.SERVER_ADDRESS || '';
-  if (addr && !HOST_PATTERN.test(addr)) {
-    log('warning: SERVER_ADDRESS is not a hostname or address, not baking it in');
-    return '';
-  }
-  return addr;
-}
-
-// Fills in the installer's own defaults, so the copy we hand out needs no
-// arguments. Defaults only: a flag on the command line still wins.
-// code is the invitation, and is left out of the copy anyone can download.
-function bakeInstaller(body, code) {
-  let text = body.toString('utf8');
-  const values = {
-    SSH_HOST: serverAddress(),
-    EXPECTED_FINGERPRINT: serverFingerprint() || '',
-    SNI_PREFIX,
-    ENROLL_CODE: code || '',
-  };
-  for (const [name, value] of Object.entries(values)) {
-    if (!value) continue;
-    const line = new RegExp(`^${name}=""$`, 'm');
-    if (!line.test(text)) {
-      log('warning: no', name, 'line to bake in', INSTALLER);
-      continue;
-    }
-    text = text.replace(line, `${name}="${value}"`);
-  }
-  return Buffer.from(text, 'utf8');
-}
-
-// Gets a code and remembers it for the banner.
-// invite is null when the admin asked for a share without a code.
-// kind is 'new', 'replacement' or 'password', and decides what the banner says.
-function announce(name, password, invite, kind) {
-  lastInvite = {
-    name,
-    password,
-    kind,
-    code: invite ? invite.enrollcode : null,
-    expiresAt: invite ? invite.expiresAt : null,
-    server: process.env.SERVER_ADDRESS || '<server address>',
-    pin: serverFingerprint(),
-  };
-}
-
-function issueInvite(name, password, replacement) {
-  const code = crypto.randomBytes(16).toString('hex');
-  const expiresAt = Date.now() + ENROLL_TTL_MS;
-  // One outstanding invitation per share; a new one supersedes the old.
-  const list = readEnrollments().filter((e) => e.user !== name);
-  list.push({ hash: idOf(code), user: name, sealed: sealPassword(code, password), expires: expiresAt });
-  writeEnrollments(list);
-  announce(name, password, { enrollcode: code, expiresAt },
-    replacement ? 'replacement' : 'new');
-  log(replacement ? 'replacement invitation for' : 'invitation for', name);
-}
-
-function parseForm(body) {
-  const out = {};
-  for (const pair of body.split('&')) {
-    if (!pair) continue;
-    const [k, v = ''] = pair.split('=');
-    out[decodeURIComponent(k)] = decodeURIComponent(v.replace(/\+/g, ' '));
-  }
-  return out;
-}
-
-// No DNS rebinding.
-const LOOPBACK_HOST = /^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\]|::1)$/;
-
-function hostAllowed(req) {
-  const raw = req.headers.host || '';
-  // Strip the port, leaving bracketed IPv6 literals intact.
-  const host = raw.startsWith('[') ? raw.replace(/\](:\d+)?$/, ']') : raw.replace(/:\d+$/, '');
-  return LOOPBACK_HOST.test(host);
-}
-
-// CSRF: posting here blind is enough to create shares or revoke a Mac. Browsers
-// always send Origin cross-origin, so a mismatch is a no. Missing means curl.
-function originAllowed(req) {
-  const origin = req.headers.origin;
-  if (!origin) return true;
-  try {
-    return LOOPBACK_HOST.test(new URL(origin).hostname);
-  } catch {
-    return false;
-  }
-}
-
-const POSTS = {
-  '/revoke': (form) => {
-    const fp = (form.fingerprint || '').trim();
-    if (!/^[A-F0-9]{2}(:[A-F0-9]{2}){31}$/.test(fp)) throw new Error('that is not a fingerprint');
-    revokeCertificate(fp);
-  },
-
-  '/cancel': async (form) => {
-    const hash = (form.hash || '').trim();
-    if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('that is not an invitation');
-    const list = readEnrollments();
-    if (!list.some((e) => e.hash === hash)) throw new Error('that invitation is already gone');
-    writeEnrollments(list.filter((e) => e.hash !== hash));
-    log('cancelled invitation for', list.find((e) => e.hash === hash).user);
-  },
-
-  // Reads a share password back out, for when someone has lost theirs.
-  '/password': (form) => {
-    const name = (form.name || '').trim();
-    if (!USER_PATTERN.test(name)) throw new Error('that is not a share name');
-    const share = readShares().find((s) => s.name === name);
-    if (!share) throw new Error(`there is no share called "${name}"`);
-    if (!share.password) throw new Error(`no PASSWORD= in ${name}.conf`);
-    announce(name, share.password, null, 'password');
-  },
-
-  '/invite': async (form) => {
-    const name = (form.name || '').trim();
-    if (!USER_PATTERN.test(name)) throw new Error('that is not a share name');
-    const share = readShares().find((s) => s.name === name);
-    if (!share) throw new Error(`there is no share called "${name}"`);
-    if (!share.password) throw new Error(`no PASSWORD= in ${name}.conf, so there is nothing to send`);
-    await issueInvite(name, share.password, true);
-  },
-
-  '/users': async (form) => {
-    const name = (form.name || '').trim();
-    const quota = (form.quota || '').trim();
-    if (!USER_PATTERN.test(name)) throw new Error('name is lowercase letters, digits and dashes');
-    if (quota && !QUOTA_PATTERN.test(quota)) throw new Error('quota looks like "500 G" or "1 T", or empty');
-    const share = createShare(name, quota);
-    // Checkboxes only submit when ticked, so absence means they unticked it.
-    if (form.invite) await issueInvite(name, share.password, false);
-    else announce(name, share.password, null, 'new');
-  },
-};
-
-async function handle(req, res) {
-  access(req, res);
-  const url = new URL(req.url, 'http://localhost');
-  const send = (status, type, body) => {
-    res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' });
-    res.end(body);
-  };
-  const page = async (status, error) => send(status, 'text/html; charset=utf-8', await renderHome(error));
-
-  if (!hostAllowed(req)) {
-    log('refused host', JSON.stringify(req.headers.host || ''));
-    return send(403, 'text/plain', 'reach this page at 127.0.0.2, not by name\n');
-  }
-  if (req.method !== 'GET' && !originAllowed(req)) {
-    log('refused cross origin request from', JSON.stringify(req.headers.origin || ''));
-    return send(403, 'text/plain', 'cross origin requests are not accepted\n');
-  }
-
-  try {
-    if (req.method === 'GET' && url.pathname === '/') {
-      if (url.searchParams.get('dismiss')) lastInvite = null;
-      return page(200, null);
-    }
-
-    // The copy the installer left on the server, so the admin can send both
-    // halves: the script and the line to run it with.
-    if (req.method === 'GET' && url.pathname === '/install.sh') {
-      let body;
-      try {
-        body = fs.readFileSync(INSTALLER);
-      } catch {
-        return send(404, 'text/plain', 'no installer on this server\n');
-      }
-      if (!body.length) return send(404, 'text/plain', 'the installer copy is empty\n');
-      // The plaintext code is never stored, only held for the open banner, so
-      // a pre-filled installer exists for that one invitation and no other.
-      const want = url.searchParams.get('invite');
-      let code = null;
-      if (want) {
-        if (!lastInvite || !lastInvite.code || idOf(lastInvite.code) !== want) {
-          return send(404, 'text/plain',
-            'that invitation is no longer open; issue a new one\n');
-        }
-        if (!readEnrollments().some((e) => e.hash === want)) {
-          return send(404, 'text/plain', 'that invitation has been used or cancelled\n');
-        }
-        code = lastInvite.code;
-      }
-      body = bakeInstaller(body, code);
-      res.writeHead(200, {
-        'content-type': 'text/x-shellscript',
-        'content-disposition': 'attachment; filename="install.sh"',
-        'content-length': body.length,
-        'cache-control': 'no-store',
-      });
-      return res.end(body);
-    }
-
-    if (req.method === 'GET' && url.pathname.startsWith('/logs/')) {
-      const name = url.pathname.slice('/logs/'.length);
-      if (!Object.prototype.hasOwnProperty.call(LOG_SOURCES, name)) {
-        return send(404, 'text/plain', 'no such log\n');
-      }
-      const id = containerIdFor(LOG_SOURCES[name]);
-      if (!id) return send(503, 'text/plain', `no running ${name} container found\n`);
-      try {
-        return send(200, 'text/plain; charset=utf-8', tailLog(id) || '(the log is empty)\n');
-      } catch (err) {
-        return send(503, 'text/plain', `could not read the ${name} log: ${err.message}\n`);
-      }
-    }
-
-    const handler = req.method === 'POST' ? POSTS[url.pathname] : null;
-    if (handler) {
-      let body = '';
-      for await (const chunk of req) {
-        body += chunk;
-        if (body.length > 8192) { req.destroy(); return; }
-      }
-      try {
-        await handler(parseForm(body));
-      } catch (err) {
-        return page(400, err.message);
-      }
-      res.writeHead(303, { location: '/' });
-      return res.end();
-    }
-
-    send(404, 'text/plain', 'not found\n');
-  } catch (err) {
-    log('request failed:', err.message);
-    send(500, 'text/plain', 'internal error\n');
-  }
-}
-
-module.exports = { handle, applyEnrollment };
-ADMINJS
-chmod 644 /etc/fez/common.js /etc/fez/server.js /etc/fez/enroll.js /etc/fez/admin.js
+`
+STYLEGO
+chmod 644 /etc/fez/build/go.mod /etc/fez/build/*.go
 
 echo "--- setting up share '$SHARE'"
 SHARE_CREATED=0
@@ -1898,8 +2431,6 @@ exec smbd --foreground --no-process-group --debug-stdout
 TMENTRY
 chmod 755 /etc/fez/timemachine-entrypoint
 
-# Empty on purpose: the inline dockerfile copies nothing.
-mkdir -p /etc/fez/build
 
 # Fifos, not files: a write blocks until the watcher reads it, and a write with
 # nothing listening fails at once instead of being lost.
@@ -1953,20 +2484,25 @@ services:
 
   # Everything else: terminates mTLS, routes by SNI, serves enroll and admin.
   fez:
-    image: fez-node:local
-    # Official alpine plus node, nothing else.
+    image: fez-server:local
+    # Built here from the sources setup put in ./build, with alpine's own go.
+    # The final stage keeps alpine because the admin pages shell out to du.
     build:
       context: ./build
       dockerfile_inline: |
+        FROM alpine:3.24 AS build
+        RUN apk add --no-cache go
+        COPY go.mod *.go /src/
+        RUN cd /src && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /fez .
         FROM alpine:3.24
-        RUN apk add --no-cache nodejs
+        COPY --from=build /fez /usr/local/bin/fez
     container_name: fez
     hostname: fez
     restart: always
     logging: *fez-logging
     depends_on:
       - samba
-    command: ["node", "/app/server.js"]
+    command: ["/usr/local/bin/fez"]
     read_only: true
     cap_drop:
       - ALL
@@ -1981,10 +2517,6 @@ services:
     ports:
       - "${TLS_PORT}:8443"
     volumes:
-      - /etc/fez/common.js:/app/common.js:ro
-      - /etc/fez/server.js:/app/server.js:ro
-      - /etc/fez/admin.js:/app/admin.js:ro
-      - /etc/fez/enroll.js:/app/enroll.js:ro
       - /etc/fez/install.sh:/app/install.sh:ro
       - /etc/fez/sni-prefix:/etc/fez/sni-prefix:ro
       - /etc/fez/server-cert.pem:/etc/fez/server-cert.pem:ro
