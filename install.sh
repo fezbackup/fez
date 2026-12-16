@@ -467,7 +467,11 @@ mkdir -p /etc/fez/build
 cat > /etc/fez/build/go.mod <<'GOMOD'
 module fez
 
-go 1.23
+// Rewritten at image build time to whichever go alpine shipped.
+go 1.26
+
+// Disable silly multipath TCP default on linux.
+godebug multipathtcp=0
 GOMOD
 cat > /etc/fez/build/main.go <<'MAINGO'
 package main
@@ -2455,7 +2459,7 @@ services:
     build:
       context: ./build
       dockerfile_inline: |
-        FROM alpine:3.24
+        FROM alpine:3
         RUN apk add --no-cache samba-server samba-common-tools attr
         RUN touch /etc/samba/lmhosts && rm -f /etc/samba/smb.conf
     container_name: fez-samba
@@ -2490,11 +2494,14 @@ services:
     build:
       context: ./build
       dockerfile_inline: |
-        FROM alpine:3.24 AS build
+        FROM alpine:3 AS build
         RUN apk add --no-cache go
         COPY go.mod *.go /src/
-        RUN cd /src && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /fez .
-        FROM alpine:3.24
+        # Update go.mod so toolset always matches the alpine version.
+        RUN cd /src \\
+         && sed -i "s/^go .*/go \$(go env GOVERSION | cut -c3- | cut -d. -f1,2)/" go.mod \\
+         && GOTOOLCHAIN=local CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /fez .
+        FROM alpine:3
         COPY --from=build /fez /usr/local/bin/fez
     container_name: fez
     hostname: fez

@@ -10,7 +10,7 @@ services:
     build:
       context: ./build
       dockerfile_inline: |
-        FROM alpine:3.24
+        FROM alpine:3
         RUN apk add --no-cache samba-server samba-common-tools attr
         RUN touch /etc/samba/lmhosts && rm -f /etc/samba/smb.conf
     container_name: fez-samba
@@ -45,11 +45,14 @@ services:
     build:
       context: ./build
       dockerfile_inline: |
-        FROM alpine:3.24 AS build
+        FROM alpine:3 AS build
         RUN apk add --no-cache go
         COPY go.mod *.go /src/
-        RUN cd /src && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /fez .
-        FROM alpine:3.24
+        # Update go.mod so toolset always matches the alpine version.
+        RUN cd /src \\
+         && sed -i "s/^go .*/go \$(go env GOVERSION | cut -c3- | cut -d. -f1,2)/" go.mod \\
+         && GOTOOLCHAIN=local CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /fez .
+        FROM alpine:3
         COPY --from=build /fez /usr/local/bin/fez
     container_name: fez
     hostname: fez
