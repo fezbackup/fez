@@ -27,7 +27,7 @@
   <array>
     <string>/bin/bash</string>
     <string>-c</string>
-    <string>exec 4&lt; &lt;(/bin/cat $CONF_DIR/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f $CONF_DIR/tunnel.sb $OPENSSL s_client -quiet -verify 5 -verify_return_error -connect $SSH_HOST:$REMOTE_TLS_PORT -servername $SERVER_NAME -cert $CONF_DIR/client-cert.pem -key /dev/fd/4 -CAfile $CONF_DIR/server-ca.pem"</string>
+    <string>exec 4&lt; &lt;(/bin/cat $CONF_DIR/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f $CONF_DIR/tunnel.sb /usr/bin/ruby --disable-gems $CONF_DIR/tunnel.rb $CONF_DIR $SSH_HOST $REMOTE_TLS_PORT $SERVER_NAME"</string>
   </array>
   <key>StandardErrorPath</key>
   <string>$LOG_FILE</string>

@@ -2859,34 +2859,100 @@ install_plist() {
 install_launchd_jobs() {
   step "Installing the local tunnel"
 
-  # Sandbox for the openssl process: outbound to one port, and a handful of
-  # files. Everything else is denied.
+  # Sandbox for the relay: outbound to one port, and a handful of files.
+  # Everything else is denied.
   sudo tee "$CONF_DIR/tunnel.sb" > /dev/null <<SANDBOX
 (version 1)
 (deny default)
 
-(allow process-exec (literal "/usr/bin/openssl"))
+(allow process-exec (literal "/usr/bin/ruby"))
 
-; Enough to load a dynamically linked binary plus this tunnel's own files.
+; Metadata only, not contents: getaddrinfo stats paths outside the list below,
+; and a path scoped file-read* does not cover that.
+(allow file-read-metadata)
+
+; Ruby resolves the realpath of everything it loads, so the directories on the
+; way have to be readable too, not just the leaves.
 (allow file-read*
        (literal "/")
+       (literal "/private")
        ; /etc is a symlink to private/etc
        (literal "/etc")
-       (subpath "/usr/lib")
-       (subpath "/usr/bin")
-       (subpath "/System/Library")
-       (subpath "/System/Volumes")
-       (literal "/private/etc/fez/client-cert.pem")
-       (literal "/private/etc/fez/server-ca.pem")
-       (literal "/private/etc/ssl/openssl.cnf")
-       (subpath "/dev/fd")
-       (literal "/dev/random")
-       (literal "/dev/urandom"))
+       (literal "/private/etc")
+       (literal "/private/etc/hosts")
+       (literal "/private/etc/resolv.conf")
+       (subpath "/private/etc/fez")
+       (subpath "/usr")
+       (subpath "/System")
+       (subpath "/dev"))
 
-(allow network-outbound (remote ip "*:$REMOTE_TLS_PORT"))
+; The unix socket is how getaddrinfo reaches mDNSResponder, so a hostname works
+; here and not just a literal address.
+(allow network-outbound
+       (literal "/private/var/run/mDNSResponder")
+       (remote ip "*:$REMOTE_TLS_PORT"))
 SANDBOX
   sudo chown root:wheel "$CONF_DIR/tunnel.sb"
   sudo chmod 644 "$CONF_DIR/tunnel.sb"
+
+  # Quoted heredoc: the script is full of $stdin and #{} that must survive.
+  sudo tee "$CONF_DIR/tunnel.rb" > /dev/null <<'TUNNELRB'
+#!/usr/bin/ruby
+# Relays the launchd socket on fd 0 and 1 to the server over mutual TLS.
+# Replaces openssl s_client, whose LibreSSL build spins at 100% cpu on a closed
+# connection and cannot be told to stop without it eating bytes of the stream.
+require 'openssl'
+require 'socket'
+
+CONF, HOST, PORT, SNI = ARGV
+abort "usage: tunnel.rb CONF_DIR HOST PORT SNI" if SNI.nil?
+
+# The key arrives on fd 4, opened by root before privileges were dropped, so
+# this process never needs read access to the file itself.
+key = IO.new(4).read
+
+ctx = OpenSSL::SSL::SSLContext.new
+ctx.cert = OpenSSL::X509::Certificate.new(File.read("#{CONF}/client-cert.pem"))
+ctx.key = OpenSSL::PKey.read(key)
+ctx.ca_file = "#{CONF}/server-ca.pem"
+ctx.verify_mode = OpenSSL::SSL::VERIFY_PEER
+# The server certificate is deliberately generic, so it is pinned by its issuer
+# rather than by name; the SNI below is what selects the route, not an identity.
+ctx.verify_hostname = false
+ctx.min_version = OpenSSL::SSL::TLS1_2_VERSION
+
+$stdin.binmode
+$stdout.binmode
+$stdout.sync = true
+
+tcp = TCPSocket.new(HOST, PORT.to_i)
+tcp.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, true)
+ssl = OpenSSL::SSL::SSLSocket.new(tcp, ctx)
+ssl.hostname = SNI
+ssl.sync_close = true
+ssl.connect
+
+# One thread per direction. copy_stream reads through the ssl object, so records
+# already decrypted into its buffer are not stranded the way a bare select
+# would strand them, and it returns on eof instead of spinning on a ready fd.
+done = Thread::Queue.new
+up = Thread.new do
+  IO.copy_stream($stdin, ssl) rescue nil
+  done << :up
+end
+down = Thread.new do
+  IO.copy_stream(ssl, $stdout) rescue nil
+  done << :down
+end
+
+# Either direction finishing ends the session: ruby cannot half close a tls
+# socket, so there is no way to shut one way down and keep draining the other.
+done.pop
+[up, down].each(&:kill)
+ssl.close rescue nil
+TUNNELRB
+  sudo chown root:wheel "$CONF_DIR/tunnel.rb"
+  sudo chmod 644 "$CONF_DIR/tunnel.rb"
 
   # The alias has to exist before launchd can bind 127.0.0.2:445 to it.
   sudo ifconfig lo0 alias "$LOOPBACK_IP" up 2> /dev/null || true
@@ -2951,7 +3017,7 @@ PLIST
   <array>
     <string>/bin/bash</string>
     <string>-c</string>
-    <string>exec 4&lt; &lt;(/bin/cat $CONF_DIR/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f $CONF_DIR/tunnel.sb $OPENSSL s_client -quiet -verify 5 -verify_return_error -connect $SSH_HOST:$REMOTE_TLS_PORT -servername $SERVER_NAME -cert $CONF_DIR/client-cert.pem -key /dev/fd/4 -CAfile $CONF_DIR/server-ca.pem"</string>
+    <string>exec 4&lt; &lt;(/bin/cat $CONF_DIR/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f $CONF_DIR/tunnel.sb /usr/bin/ruby --disable-gems $CONF_DIR/tunnel.rb $CONF_DIR $SSH_HOST $REMOTE_TLS_PORT $SERVER_NAME"</string>
   </array>
   <key>StandardErrorPath</key>
   <string>$LOG_FILE</string>
@@ -2999,7 +3065,7 @@ PLIST
     <string>/bin/bash</string>
     <string>-c</string>
     <!-- after reading the key, openssl is run as the nobody user, in a seatbelt sandbox -->
-    <string>exec 4&lt; &lt;(/bin/cat $CONF_DIR/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f $CONF_DIR/tunnel.sb $OPENSSL s_client -quiet -verify 5 -verify_return_error -connect $SSH_HOST:$REMOTE_TLS_PORT -servername $ADMIN_NAME -cert $CONF_DIR/client-cert.pem -key /dev/fd/4 -CAfile $CONF_DIR/server-ca.pem"</string>
+    <string>exec 4&lt; &lt;(/bin/cat $CONF_DIR/client-key.pem); exec /usr/bin/su -m nobody -c "exec /usr/bin/sandbox-exec -f $CONF_DIR/tunnel.sb /usr/bin/ruby --disable-gems $CONF_DIR/tunnel.rb $CONF_DIR $SSH_HOST $REMOTE_TLS_PORT $ADMIN_NAME"</string>
   </array>
   <key>StandardErrorPath</key>
   <string>$LOG_FILE</string>

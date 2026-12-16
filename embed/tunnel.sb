@@ -1,22 +1,29 @@
 (version 1)
 (deny default)
 
-(allow process-exec (literal "/usr/bin/openssl"))
+(allow process-exec (literal "/usr/bin/ruby"))
 
-; Enough to load a dynamically linked binary plus this tunnel's own files.
+; Metadata only, not contents: getaddrinfo stats paths outside the list below,
+; and a path scoped file-read* does not cover that.
+(allow file-read-metadata)
+
+; Ruby resolves the realpath of everything it loads, so the directories on the
+; way have to be readable too, not just the leaves.
 (allow file-read*
        (literal "/")
+       (literal "/private")
        ; /etc is a symlink to private/etc
        (literal "/etc")
-       (subpath "/usr/lib")
-       (subpath "/usr/bin")
-       (subpath "/System/Library")
-       (subpath "/System/Volumes")
-       (literal "/private/etc/fez/client-cert.pem")
-       (literal "/private/etc/fez/server-ca.pem")
-       (literal "/private/etc/ssl/openssl.cnf")
-       (subpath "/dev/fd")
-       (literal "/dev/random")
-       (literal "/dev/urandom"))
+       (literal "/private/etc")
+       (literal "/private/etc/hosts")
+       (literal "/private/etc/resolv.conf")
+       (subpath "/private/etc/fez")
+       (subpath "/usr")
+       (subpath "/System")
+       (subpath "/dev"))
 
-(allow network-outbound (remote ip "*:$REMOTE_TLS_PORT"))
+; The unix socket is how getaddrinfo reaches mDNSResponder, so a hostname works
+; here and not just a literal address.
+(allow network-outbound
+       (literal "/private/var/run/mDNSResponder")
+       (remote ip "*:$REMOTE_TLS_PORT"))

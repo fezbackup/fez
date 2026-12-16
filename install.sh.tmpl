@@ -611,13 +611,20 @@ install_plist() {
 install_launchd_jobs() {
   step "Installing the local tunnel"
 
-  # Sandbox for the openssl process: outbound to one port, and a handful of
-  # files. Everything else is denied.
+  # Sandbox for the relay: outbound to one port, and a handful of files.
+  # Everything else is denied.
   sudo tee "$CONF_DIR/tunnel.sb" > /dev/null <<SANDBOX
 @@EMBED:tunnel.sb@@
 SANDBOX
   sudo chown root:wheel "$CONF_DIR/tunnel.sb"
   sudo chmod 644 "$CONF_DIR/tunnel.sb"
+
+  # Quoted heredoc: the script is full of $stdin and #{} that must survive.
+  sudo tee "$CONF_DIR/tunnel.rb" > /dev/null <<'TUNNELRB'
+@@EMBED:tunnel.rb@@
+TUNNELRB
+  sudo chown root:wheel "$CONF_DIR/tunnel.rb"
+  sudo chmod 644 "$CONF_DIR/tunnel.rb"
 
   # The alias has to exist before launchd can bind 127.0.0.2:445 to it.
   sudo ifconfig lo0 alias "$LOOPBACK_IP" up 2> /dev/null || true
