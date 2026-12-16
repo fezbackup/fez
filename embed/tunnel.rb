@@ -1,15 +1,18 @@
 #!/usr/bin/ruby
-# Relays the launchd socket on fd 0 and 1 to the server over mutual TLS.
-# Replaces openssl s_client, whose LibreSSL build spins at 100% cpu on a closed
-# connection and cannot be told to stop without it eating bytes of the stream.
+
+#
+# Drop-in replacement for openssl s_client, which on macOS does not have
+# good no_ign_eof support. Meant to be run as an inetd socket, with fd
+# 0/1 connected to read and write ends of the network socket.
+#
+
 require 'openssl'
 require 'socket'
 
 CONF, HOST, PORT, SNI = ARGV
 abort "usage: tunnel.rb CONF_DIR HOST PORT SNI" if SNI.nil?
 
-# The key arrives on fd 4, opened by root before privileges were dropped, so
-# this process never needs read access to the file itself.
+# The key arrives on fd 4, opened by root before privileges were dropped.
 key = IO.new(4).read
 
 ctx = OpenSSL::SSL::SSLContext.new

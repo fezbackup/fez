@@ -16,8 +16,7 @@ chmod +x /tmp/install_fez.sh
 /tmp/install_fez.sh 1.2.3.4
 ```
 
-Replace `1.2.3.4` with your server's address. If you want to administer multiple
-users, provide the `--multiuser` flag to the install script.
+Replace `1.2.3.4` with your server's address.
 
 This script will install fez on the server if needed, and configure and mount a
 share called "timemachine" that can be set up as a Time Machine destination. It
@@ -43,7 +42,7 @@ InterServer rents storage VPS servers by the slice, at $3 per TB per month.
 
 ```
 $ ./install.sh --help
-fez installer 1.0.0
+fez installer 0.7.0
 
 Usage: install.sh [HOST] [options]
 
@@ -62,7 +61,8 @@ Options:
                       backup instead of how to turn Time Machine on.
       --no-automount  Do not mount the share when finished
       --admin         Make this Mac an administrator: adds its certificate to
-                      the server's admin UI list.
+                      the server's admin list. The server does not serve the
+                      admin page until one Mac has this.
       --server-only   Update/install the Linux server over ssh, does not touch
                       this Mac.
       --no-ssh        Set up this Mac only, without touching the server.
@@ -88,11 +88,11 @@ based Linux, you must also install docker yourself first.
 Time Machine
      |
      v
-127.0.0.2:445            launchd socket, one openssl process per connection
+127.0.0.2:445            launchd socket, one ruby process per connection
      |
      |     (mutual TLS over the internet)
      v
-your-server:443          traefik, requires your client certificate
+your-server:443          fez, a Go binary. Requires your client certificate
      |
      v
 samba:4445               Samba, Docker internal network only
@@ -101,23 +101,31 @@ samba:4445               Samba, Docker internal network only
     /tm                  your backups on the server's disk
 ```
 
-With `--multiuser` there are two more containers on that same port, routed via SNI:
+The server answers three names on that one port. fez reads the name from the
+TLS hello and sends the connection to the correct place. A random prefix, made
+once at install time, gates all three. The server refuses every other name
+before it sends its own certificate.
 
 ```
-your-server:443                traefik (alpine + traefik)
+your-server:443                fez (one static Go binary, scratch image)
      |
-     +-- fez.internal              your client certificate  -> Samba (alpine + samba)
-     +-- <PIN>.public.fez.internal no certificate     -> enrollment API (alpine + nodejs)
-     +-- admin.fez.internal        an admin certificate     -> admin page (alpine + nodejs)
+     +-- <PREFIX>.fez.internal        your client certificate  -> Samba (alpine + samba)
+     +-- <PREFIX>.admin.fez.internal  an admin certificate     -> admin page
+     +-- <PREFIX>.public.fez.internal no certificate           -> enrollment
 ```
+
+The admin page and the enrollment endpoint are part of the fez binary. There is
+no separate container for them.
 
 ## Keeping it updated
 
 To update all images on the server:
 
 ```
-cd /etc/fez && docker compose pull && docker compose up -d
+cd /etc/fez && docker compose build --pull && docker compose up -d
 ```
+
+Both images are built on the server, so `docker compose pull` does nothing.
 
 Re-running the installer against the same server is also safe. It keeps your
 existing keys and certificates, rewrites the configuration and restarts the
