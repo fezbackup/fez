@@ -95,10 +95,9 @@ Options:
                       backup instead of how to turn Time Machine on.
       --no-automount  Do not mount the share when finished
       --admin         Make this Mac an administrator: adds its certificate to
-                      the server's admin list and switches the admin page on.
-                      Needs SSH access to the server. Until some Mac is given
-                      this, the admin pages are not served at all.
-      --server-only   Update the server over ssh and nothing else.
+                      the server's admin UI list.
+      --server-only   Update/install the Linux server over ssh, does not touch
+                      this Mac.
       --no-ssh        Set up this Mac only, without touching the server.
                       Use this when someone else runs the server: it prints a
                       certificate to send them, and they add it for you.
@@ -107,12 +106,10 @@ Options:
       --uninstall     Undo everything on this Mac: the tunnels, /etc/fez, the
                       loopback alias and the logs. Leaves the server and the
                       backups on it alone.
-      --sni-prefix    The hostname prefix the server answers on at all.
-                      Already built into the script the admin page serves;
-                      only needed with a copy from elsewhere.
+      --sni-prefix    The hostname/SNI prefix to pin the server to.
       --fingerprint   Require the server certificate to match this SHA-256
-                      fingerprint rather than trusting whatever answers.
-      --help          Show this message
+                      fingerprint.
+      --help          Show this message.
 
 The server must be a Linux distro that you can SSH into. For non-Debian
 based Linux, you must also install docker yourself first.

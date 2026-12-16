@@ -60,16 +60,11 @@ Options:
                       to make new ones. Installs the tunnel and mounts the
                       share exactly as usual, then tells you how to open the
                       backup instead of how to turn Time Machine on.
-      --multiuser     Server side setup option. Enables admin UI and enroll
-                      endpoints, so you can add people from a browser instead of
-                      over SSH. The Mac that installs this is the only one that
-                      can reach the admin page.
       --no-automount  Do not mount the share when finished
       --admin         Make this Mac an administrator: adds its certificate to
-                      the server's admin list and switches the admin page on.
-                      Implies --multiuser, and needs SSH access to the server.
-      --server-only   Update the server over ssh and nothing else. Pass --multiuser
-                      as well if the server runs the admin page.
+                      the server's admin UI list.
+      --server-only   Update/install the Linux server over ssh, does not touch
+                      this Mac.
       --no-ssh        Set up this Mac only, without touching the server.
                       Use this when someone else runs the server: it prints a
                       certificate to send them, and they add it for you.
@@ -78,10 +73,10 @@ Options:
       --uninstall     Undo everything on this Mac: the tunnels, /etc/fez, the
                       loopback alias and the logs. Leaves the server and the
                       backups on it alone.
-      --sni-prefix    The hostname prefix the server answers on at all.
+      --sni-prefix    The hostname/SNI prefix to pin the server to.
       --fingerprint   Require the server certificate to match this SHA-256
-                      fingerprint rather than trusting whatever answers.
-      --help          Show this message
+                      fingerprint.
+      --help          Show this message.
 
 The server must be a Linux distro that you can SSH into. For non-Debian
 based Linux, you must also install docker yourself first.
